@@ -28,9 +28,75 @@ float lerp_angle_deg(float a, float b, float t)
 	return res < 0.0f ? res + 360.0f : res;
 }
 
+float angle_diff_abs_deg(float a, float b)
+{
+	return std::abs(std::fmod(b - a + 540.0f, 360.0f) - 180.0f);
+}
+
 Color3 lerp_color(const Color3 &a, const Color3 &b, float t)
 {
 	return {lerpf(a.r, b.r, t), lerpf(a.g, b.g, t), lerpf(a.b, b.b, t)};
+}
+
+float srgb_to_lin_ch(float v)
+{
+	v = std::clamp(v, 0.0f, 1.0f);
+	return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
+float lin_to_srgb_ch(float v)
+{
+	v = std::max(v, 0.0f);
+	float s = (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+	return std::clamp(s, 0.0f, 1.0f);
+}
+
+Color3 lerp_color_linear(const Color3 &a, const Color3 &b, float t)
+{
+	return {
+		lin_to_srgb_ch(lerpf(srgb_to_lin_ch(a.r), srgb_to_lin_ch(b.r), t)),
+		lin_to_srgb_ch(lerpf(srgb_to_lin_ch(a.g), srgb_to_lin_ch(b.g), t)),
+		lin_to_srgb_ch(lerpf(srgb_to_lin_ch(a.b), srgb_to_lin_ch(b.b), t)),
+	};
+}
+
+float lerp_geom_active(float va, bool on_a, float vb, bool on_b, float s)
+{
+	if (!on_a && on_b)
+		return vb;
+	if (on_a && !on_b)
+		return va;
+	return lerpf(va, vb, s);
+}
+
+Color3 lerp_color_active(const Color3 &ca, bool on_a, const Color3 &cb, bool on_b, float s)
+{
+	if (!on_a && on_b)
+		return cb;
+	if (on_a && !on_b)
+		return ca;
+	return lerp_color_linear(ca, cb, s);
+}
+
+std::string lerp_override_map_str(const std::string &raw_a, const std::string &raw_b, float s, bool is_exposure)
+{
+	if (raw_a == raw_b)
+		return raw_b;
+	auto ma = is_exposure ? parse_layer_exposure_map(raw_a) : parse_layer_blur_map(raw_a);
+	auto mb = is_exposure ? parse_layer_exposure_map(raw_b) : parse_layer_blur_map(raw_b);
+	std::unordered_map<std::string, float> out;
+	out.reserve(ma.size() + mb.size());
+	for (const auto &kv : ma) {
+		auto it = mb.find(kv.first);
+		float vb = (it != mb.end()) ? it->second : 0.0f;
+		out[kv.first] = lerpf(kv.second, vb, s);
+	}
+	for (const auto &kv : mb) {
+		if (ma.find(kv.first) == ma.end()) {
+			out[kv.first] = lerpf(0.0f, kv.second, s);
+		}
+	}
+	return is_exposure ? serialize_layer_exposure_map(out) : serialize_layer_blur_map(out);
 }
 
 Color3 read_color(obs_data_t *s, const char *key, const Color3 &def)
@@ -655,7 +721,12 @@ FxParams make_neutral_reset_params()
 FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 {
 	t = std::clamp(t, 0.0f, 1.0f);
-	float s = t * t * (3.0f - 2.0f * t);
+	if (t >= 0.9995f)
+		return b;
+
+	// Velvety C2 quintic optical easing with gentle ease-out deceleration tail (zero jerk at start & end!)
+	float u = 1.0f - std::pow(1.0f - t, 1.22f);
+	float s = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
 
 	FxParams o = b;
 	o.master_strength = lerpf(a.master_strength, b.master_strength, s);
@@ -665,78 +736,119 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.atmosphere_mix = lerpf(a.atmosphere_mix, b.atmosphere_mix, s);
 	o.light_angle_deg = lerp_angle_deg(a.light_angle_deg, b.light_angle_deg, s);
 	o.light_elevation = lerpf(a.light_elevation, b.light_elevation, s);
-	o.light_color = lerp_color(a.light_color, b.light_color, s);
-	o.shadow_color = lerp_color(a.shadow_color, b.shadow_color, s);
+	o.light_color = lerp_color_linear(a.light_color, b.light_color, s);
+	o.shadow_color = lerp_color_linear(a.shadow_color, b.shadow_color, s);
+
+	// Smoothly interpolate per-layer blurs & exposures when switching presets
+	o.layer_blur_overrides = lerp_override_map_str(a.layer_blur_overrides, b.layer_blur_overrides, s, false);
+	o.layer_exposure_overrides =
+		lerp_override_map_str(a.layer_exposure_overrides, b.layer_exposure_overrides, s, true);
+
+	// Gentle mid-transition dip when master key light flips >105 deg across character so rim/shadow crossfade cleanly
+	const float key_flip = std::clamp((angle_diff_abs_deg(a.light_angle_deg, b.light_angle_deg) - 105.0f) / 75.0f,
+					  0.0f, 1.0f);
+	const float flip_dip = 1.0f - 0.48f * key_flip * std::sin(3.14159265f * s);
 
 	o.sculpture_enabled = a.sculpture_enabled || b.sculpture_enabled;
 	float as = a.sculpture_enabled ? 1.0f : 0.0f;
 	float bs = b.sculpture_enabled ? 1.0f : 0.0f;
+	const bool pool_on_a = a.sculpture_enabled && a.key_pool_strength > 0.001f;
+	const bool pool_on_b = b.sculpture_enabled && b.key_pool_strength > 0.001f;
 	o.bg_ambient_dim = lerpf(a.bg_ambient_dim * as, b.bg_ambient_dim * bs, s);
 	o.char_ambient_dim = lerpf(a.char_ambient_dim * as, b.char_ambient_dim * bs, s);
 	o.char_dir_shade = lerpf(a.char_dir_shade * as, b.char_dir_shade * bs, s);
 	o.key_pool_strength = lerpf(a.key_pool_strength * as, b.key_pool_strength * bs, s);
-	o.key_pool_radius = lerpf(a.key_pool_radius, b.key_pool_radius, s);
-	o.key_pool_x = lerpf(a.key_pool_x, b.key_pool_x, s);
-	o.key_pool_y = lerpf(a.key_pool_y, b.key_pool_y, s);
-	o.shadow_depth_tint = lerpf(a.shadow_depth_tint, b.shadow_depth_tint, s);
+	o.key_pool_radius = lerp_geom_active(a.key_pool_radius, pool_on_a, b.key_pool_radius, pool_on_b, s);
+	o.key_pool_x = lerp_geom_active(a.key_pool_x, pool_on_a, b.key_pool_x, pool_on_b, s);
+	o.key_pool_y = lerp_geom_active(a.key_pool_y, pool_on_a, b.key_pool_y, pool_on_b, s);
+	const float sdt_a = (a.sculpture_enabled || a.color_enabled) ? a.shadow_depth_tint : 0.0f;
+	const float sdt_b = (b.sculpture_enabled || b.color_enabled) ? b.shadow_depth_tint : 0.0f;
+	o.shadow_depth_tint = lerpf(sdt_a, sdt_b, s);
 
 	o.depth_enabled = a.depth_enabled || b.depth_enabled;
 	float ad = a.depth_enabled ? 1.0f : 0.0f;
 	float bd = b.depth_enabled ? 1.0f : 0.0f;
+	const bool haze_on_a = a.depth_enabled && a.aerial_haze_strength > 0.001f;
+	const bool haze_on_b = b.depth_enabled && b.aerial_haze_strength > 0.001f;
 	o.bg_blur_radius = lerpf(a.bg_blur_radius * ad, b.bg_blur_radius * bd, s);
 	o.bg_bokeh_boost = lerpf(a.bg_bokeh_boost * ad, b.bg_bokeh_boost * bd, s);
 	o.fg_blur_radius = lerpf(a.fg_blur_radius * ad, b.fg_blur_radius * bd, s);
 	o.fg_bokeh_boost = lerpf(a.fg_bokeh_boost * ad, b.fg_bokeh_boost * bd, s);
 	o.aerial_haze_strength = lerpf(a.aerial_haze_strength * ad, b.aerial_haze_strength * bd, s);
-	o.aerial_haze_gradient = lerpf(a.aerial_haze_gradient, b.aerial_haze_gradient, s);
-	o.aerial_haze_color = lerp_color(a.aerial_haze_color, b.aerial_haze_color, s);
+	o.aerial_haze_gradient = lerp_geom_active(a.aerial_haze_gradient, haze_on_a, b.aerial_haze_gradient, haze_on_b, s);
+	o.aerial_haze_color = lerp_color_active(a.aerial_haze_color, haze_on_a, b.aerial_haze_color, haze_on_b, s);
 	o.parallax_amount = lerpf(a.parallax_enabled ? a.parallax_amount : 0.0f,
 				  b.parallax_enabled ? b.parallax_amount : 0.0f, s);
-	o.parallax_speed = lerpf(a.parallax_speed, b.parallax_speed, s);
+	o.parallax_speed = lerp_geom_active(a.parallax_speed, a.parallax_enabled, b.parallax_speed, b.parallax_enabled, s);
 	o.parallax_enabled = o.parallax_amount > 0.001f;
 
 	o.integration_enabled = a.integration_enabled || b.integration_enabled;
 	float ai = a.integration_enabled ? 1.0f : 0.0f;
 	float bi = b.integration_enabled ? 1.0f : 0.0f;
+	const bool wrap_on_a = a.integration_enabled && a.light_wrap_strength > 0.001f;
+	const bool wrap_on_b = b.integration_enabled && b.light_wrap_strength > 0.001f;
+	const bool rim_on_a = a.integration_enabled && a.rim_strength > 0.001f && a.rim_opacity > 0.001f;
+	const bool rim_on_b = b.integration_enabled && b.rim_strength > 0.001f && b.rim_opacity > 0.001f;
+	const bool cs_on_a = a.integration_enabled && a.cast_shadow_strength > 0.001f;
+	const bool cs_on_b = b.integration_enabled && b.cast_shadow_strength > 0.001f;
 	o.light_wrap_strength = lerpf(a.light_wrap_strength * ai, b.light_wrap_strength * bi, s);
-	o.light_wrap_width = lerpf(a.light_wrap_width, b.light_wrap_width, s);
-	o.light_wrap_bg_tint = lerpf(a.light_wrap_bg_tint, b.light_wrap_bg_tint, s);
-	o.rim_strength = lerpf(a.rim_strength * ai, b.rim_strength * bi, s);
-	o.rim_width = lerpf(a.rim_width, b.rim_width, s);
-	o.rim_softness = lerpf(a.rim_softness, b.rim_softness, s);
-	o.rim_opacity = lerpf(a.rim_opacity, b.rim_opacity, s);
-	o.rim_bg_modulate = lerpf(a.rim_bg_modulate, b.rim_bg_modulate, s);
-	o.rim_color = lerp_color(a.rim_color, b.rim_color, s);
+	o.light_wrap_width = lerp_geom_active(a.light_wrap_width, wrap_on_a, b.light_wrap_width, wrap_on_b, s);
+	o.light_wrap_bg_tint = lerp_geom_active(a.light_wrap_bg_tint, wrap_on_a, b.light_wrap_bg_tint, wrap_on_b, s);
+	o.rim_strength = lerpf(a.rim_strength * ai, b.rim_strength * bi, s) * flip_dip;
+	o.rim_width = lerp_geom_active(a.rim_width, rim_on_a, b.rim_width, rim_on_b, s);
+	o.rim_softness = lerp_geom_active(a.rim_softness, rim_on_a, b.rim_softness, rim_on_b, s);
+	o.rim_opacity = lerp_geom_active(a.rim_opacity, rim_on_a, b.rim_opacity, rim_on_b, s);
+	o.rim_bg_modulate = lerp_geom_active(a.rim_bg_modulate, rim_on_a, b.rim_bg_modulate, rim_on_b, s);
+	// Resolve effective rim color across rim_use_master_light toggles (eliminates instant color pop!)
+	const Color3 eff_rim_a = a.rim_use_master_light ? a.light_color : a.rim_color;
+	const Color3 eff_rim_b = b.rim_use_master_light ? b.light_color : b.rim_color;
+	o.rim_color = lerp_color_active(eff_rim_a, rim_on_a, eff_rim_b, rim_on_b, s);
+	o.rim_use_master_light = false;
 	o.color_trace_strength = lerpf(a.color_trace_strength * ai, b.color_trace_strength * bi, s);
 	o.edge_soften = lerpf(a.edge_soften * ai, b.edge_soften * bi, s);
 	o.black_lift = lerpf(a.black_lift * ai, b.black_lift * bi, s);
 	o.shadow_tint_strength = lerpf(a.shadow_tint_strength * ai, b.shadow_tint_strength * bi, s);
 	o.bg_color_match = lerpf(a.bg_color_match * ai, b.bg_color_match * bi, s);
-	o.cast_shadow_strength = lerpf(a.cast_shadow_strength * ai, b.cast_shadow_strength * bi, s);
-	o.cast_shadow_offset = lerpf(a.cast_shadow_offset, b.cast_shadow_offset, s);
-	o.cast_shadow_blur = lerpf(a.cast_shadow_blur, b.cast_shadow_blur, s);
+	o.cast_shadow_strength = lerpf(a.cast_shadow_strength * ai, b.cast_shadow_strength * bi, s) * flip_dip;
+	o.cast_shadow_offset = lerp_geom_active(a.cast_shadow_offset, cs_on_a, b.cast_shadow_offset, cs_on_b, s);
+	o.cast_shadow_blur = lerp_geom_active(a.cast_shadow_blur, cs_on_a, b.cast_shadow_blur, cs_on_b, s);
 
 	o.light_fx_enabled = a.light_fx_enabled || b.light_fx_enabled;
 	float al = a.light_fx_enabled ? 1.0f : 0.0f;
 	float bl = b.light_fx_enabled ? 1.0f : 0.0f;
+	const bool bloom_on_a = a.light_fx_enabled && a.bloom_strength > 0.001f;
+	const bool bloom_on_b = b.light_fx_enabled && b.bloom_strength > 0.001f;
+	const bool hal_on_a = a.light_fx_enabled && a.halation_strength > 0.001f;
+	const bool hal_on_b = b.light_fx_enabled && b.halation_strength > 0.001f;
+	const bool pw_on_a = a.light_fx_enabled && a.para_warm_strength > 0.001f;
+	const bool pw_on_b = b.light_fx_enabled && b.para_warm_strength > 0.001f;
+	const bool pc_on_a = a.light_fx_enabled && a.para_cool_strength > 0.001f;
+	const bool pc_on_b = b.light_fx_enabled && b.para_cool_strength > 0.001f;
+	const bool gr_on_a = a.light_fx_enabled && a.god_rays_strength > 0.001f;
+	const bool gr_on_b = b.light_fx_enabled && b.god_rays_strength > 0.001f;
 	o.bloom_strength = lerpf(a.bloom_strength * al, b.bloom_strength * bl, s);
-	o.bloom_threshold = lerpf(a.bloom_threshold, b.bloom_threshold, s);
-	o.bloom_soft_knee = lerpf(a.bloom_soft_knee, b.bloom_soft_knee, s);
-	o.bloom_radius = lerpf(a.bloom_radius, b.bloom_radius, s);
+	o.bloom_threshold = lerp_geom_active(a.bloom_threshold, bloom_on_a, b.bloom_threshold, bloom_on_b, s);
+	o.bloom_soft_knee = lerp_geom_active(a.bloom_soft_knee, bloom_on_a, b.bloom_soft_knee, bloom_on_b, s);
+	o.bloom_radius = lerp_geom_active(a.bloom_radius, bloom_on_a, b.bloom_radius, bloom_on_b, s);
 	o.bloom_wide_veil = lerpf(a.bloom_wide_veil * al, b.bloom_wide_veil * bl, s);
 	o.bloom_tint_strength = lerpf(a.bloom_tint_strength * al, b.bloom_tint_strength * bl, s);
-	o.bloom_tint_color = lerp_color(a.bloom_tint_color, b.bloom_tint_color, s);
+	o.bloom_tint_color = lerp_color_active(a.bloom_tint_color, bloom_on_a, b.bloom_tint_color, bloom_on_b, s);
 	o.diffusion_strength = lerpf(a.diffusion_strength * al, b.diffusion_strength * bl, s);
 	o.diffusion_softlight = lerpf(a.diffusion_softlight * al, b.diffusion_softlight * bl, s);
 	o.face_guard_strength = lerpf(a.face_guard_strength, b.face_guard_strength, s);
 	o.halation_strength = lerpf(a.halation_strength * al, b.halation_strength * bl, s);
-	o.halation_color = lerp_color(a.halation_color, b.halation_color, s);
+	o.halation_color = lerp_color_active(a.halation_color, hal_on_a, b.halation_color, hal_on_b, s);
 	o.para_warm_strength = lerpf(a.para_warm_strength * al, b.para_warm_strength * bl, s);
-	o.para_warm_color = lerp_color(a.para_warm_color, b.para_warm_color, s);
 	o.para_cool_strength = lerpf(a.para_cool_strength * al, b.para_cool_strength * bl, s);
-	o.para_cool_color = lerp_color(a.para_cool_color, b.para_cool_color, s);
+	const Color3 eff_pw_a = a.para_use_master_light ? a.light_color : a.para_warm_color;
+	const Color3 eff_pw_b = b.para_use_master_light ? b.light_color : b.para_warm_color;
+	const Color3 eff_pc_a = a.para_use_master_light ? a.shadow_color : a.para_cool_color;
+	const Color3 eff_pc_b = b.para_use_master_light ? b.shadow_color : b.para_cool_color;
+	o.para_warm_color = lerp_color_active(eff_pw_a, pw_on_a, eff_pw_b, pw_on_b, s);
+	o.para_cool_color = lerp_color_active(eff_pc_a, pc_on_a, eff_pc_b, pc_on_b, s);
+	o.para_use_master_light = false;
 	o.god_rays_strength = lerpf(a.god_rays_strength * al, b.god_rays_strength * bl, s);
-	o.god_rays_spread = lerpf(a.god_rays_spread, b.god_rays_spread, s);
+	o.god_rays_spread = lerp_geom_active(a.god_rays_spread, gr_on_a, b.god_rays_spread, gr_on_b, s);
 	o.dust_back_strength = lerpf(a.dust_back_strength * al, b.dust_back_strength * bl, s);
 	o.dust_front_strength = lerpf(a.dust_front_strength * al, b.dust_front_strength * bl, s);
 	o.dust_speed = lerpf(a.dust_speed, b.dust_speed, s);
@@ -744,17 +856,21 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.lens_enabled = a.lens_enabled || b.lens_enabled;
 	float an = a.lens_enabled ? 1.0f : 0.0f;
 	float bn = b.lens_enabled ? 1.0f : 0.0f;
+	const bool vig_on_a = a.lens_enabled && a.vignette_strength > 0.001f;
+	const bool vig_on_b = b.lens_enabled && b.vignette_strength > 0.001f;
 	o.chromatic_aberration = lerpf(a.chromatic_aberration * an, b.chromatic_aberration * bn, s);
 	o.ca_center_guard = lerpf(a.ca_center_guard, b.ca_center_guard, s);
 	o.vignette_strength = lerpf(a.vignette_strength * an, b.vignette_strength * bn, s);
-	o.vignette_softness = lerpf(a.vignette_softness, b.vignette_softness, s);
-	o.vignette_color = lerp_color(a.vignette_color, b.vignette_color, s);
+	o.vignette_softness = lerp_geom_active(a.vignette_softness, vig_on_a, b.vignette_softness, vig_on_b, s);
+	o.vignette_color = lerp_color_active(a.vignette_color, vig_on_a, b.vignette_color, vig_on_b, s);
 	o.grain_strength = lerpf(a.grain_strength * an, b.grain_strength * bn, s);
 	o.grain_size = lerpf(a.grain_size, b.grain_size, s);
 
 	o.color_enabled = a.color_enabled || b.color_enabled;
 	float ac = a.color_enabled ? 1.0f : 0.0f;
 	float bc = b.color_enabled ? 1.0f : 0.0f;
+	const bool ht_on_a = a.color_enabled && a.highlight_tint_strength > 0.001f;
+	const bool ht_on_b = b.color_enabled && b.highlight_tint_strength > 0.001f;
 	o.exposure = lerpf(a.exposure * ac, b.exposure * bc, s);
 	o.contrast = lerpf(1.0f + (a.contrast - 1.0f) * ac, 1.0f + (b.contrast - 1.0f) * bc, s);
 	o.toe_crush = lerpf(a.toe_crush * ac, b.toe_crush * bc, s);
@@ -763,11 +879,35 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.tint = lerpf(a.tint * ac, b.tint * bc, s);
 	o.filmic_rolloff = lerpf(a.filmic_rolloff * ac, b.filmic_rolloff * bc, s);
 	o.highlight_tint_strength = lerpf(a.highlight_tint_strength * ac, b.highlight_tint_strength * bc, s);
-	o.highlight_tint_color = lerp_color(a.highlight_tint_color, b.highlight_tint_color, s);
-	o.lift = lerp_color(a.lift, b.lift, s);
-	o.gamma = lerp_color(a.gamma, b.gamma, s);
-	o.gain = lerp_color(a.gain, b.gain, s);
-	o.lut_strength = lerpf(a.lut_strength * ac, b.lut_strength * bc, s);
+	o.highlight_tint_color =
+		lerp_color_active(a.highlight_tint_color, ht_on_a, b.highlight_tint_color, ht_on_b, s);
+	const Color3 neutral_zero{0.0f, 0.0f, 0.0f};
+	const Color3 neutral_one{1.0f, 1.0f, 1.0f};
+	o.lift = lerp_color(a.color_enabled ? a.lift : neutral_zero, b.color_enabled ? b.lift : neutral_zero, s);
+	o.gamma = lerp_color(a.color_enabled ? a.gamma : neutral_zero, b.color_enabled ? b.gamma : neutral_zero, s);
+	o.gain = lerp_color(a.color_enabled ? a.gain : neutral_one, b.color_enabled ? b.gain : neutral_one, s);
+
+	// Smooth 2-phase 3D LUT crossfade (eliminates instant color jump when switching .cube LUTs!)
+	const float lut_a = (a.color_enabled && !a.lut_path.empty()) ? a.lut_strength : 0.0f;
+	const float lut_b = (b.color_enabled && !b.lut_path.empty()) ? b.lut_strength : 0.0f;
+	if (a.lut_path == b.lut_path) {
+		o.lut_path = b.lut_path;
+		o.lut_strength = lerpf(lut_a, lut_b, s);
+	} else if (lut_a > 0.001f && lut_b > 0.001f) {
+		if (s < 0.5f) {
+			o.lut_path = a.lut_path;
+			o.lut_strength = lut_a * (1.0f - 2.0f * s);
+		} else {
+			o.lut_path = b.lut_path;
+			o.lut_strength = lut_b * (2.0f * s - 1.0f);
+		}
+	} else if (lut_a > 0.001f) {
+		o.lut_path = a.lut_path;
+		o.lut_strength = lut_a * (1.0f - s);
+	} else {
+		o.lut_path = b.lut_path;
+		o.lut_strength = lut_b * s;
+	}
 
 	o.special_fx_enabled = a.special_fx_enabled || b.special_fx_enabled;
 	float af = a.special_fx_enabled ? 1.0f : 0.0f;
@@ -782,40 +922,37 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.stage_enabled = a.stage_enabled || b.stage_enabled;
 	float ast = a.stage_enabled ? 1.0f : 0.0f;
 	float bst = b.stage_enabled ? 1.0f : 0.0f;
+	const bool stage_on_a = a.stage_enabled && (a.stage_beam_strength > 0.001f || a.stage_spotlight > 0.001f ||
+						    a.stage_floor_glow > 0.001f);
+	const bool stage_on_b = b.stage_enabled && (b.stage_beam_strength > 0.001f || b.stage_spotlight > 0.001f ||
+						    b.stage_floor_glow > 0.001f);
 	o.stage_beam_strength = lerpf(a.stage_beam_strength * ast, b.stage_beam_strength * bst, s);
-	o.stage_beam_count = lerpf(a.stage_beam_count, b.stage_beam_count, s);
-	o.stage_beam_width = lerpf(a.stage_beam_width, b.stage_beam_width, s);
-	o.stage_sweep_speed = lerpf(a.stage_sweep_speed, b.stage_sweep_speed, s);
+	o.stage_beam_count = lerp_geom_active(a.stage_beam_count, stage_on_a, b.stage_beam_count, stage_on_b, s);
+	o.stage_beam_width = lerp_geom_active(a.stage_beam_width, stage_on_a, b.stage_beam_width, stage_on_b, s);
+	o.stage_sweep_speed = lerp_geom_active(a.stage_sweep_speed, stage_on_a, b.stage_sweep_speed, stage_on_b, s);
 	o.stage_spotlight = lerpf(a.stage_spotlight * ast, b.stage_spotlight * bst, s);
 	o.stage_floor_glow = lerpf(a.stage_floor_glow * ast, b.stage_floor_glow * bst, s);
 	o.stage_pulse = lerpf(a.stage_pulse * ast, b.stage_pulse * bst, s);
-	o.stage_color_a = lerp_color(a.stage_color_a, b.stage_color_a, s);
-	o.stage_color_b = lerp_color(a.stage_color_b, b.stage_color_b, s);
+	o.stage_color_a = lerp_color_active(a.stage_color_a, stage_on_a, b.stage_color_a, stage_on_b, s);
+	o.stage_color_b = lerp_color_active(a.stage_color_b, stage_on_a, b.stage_color_b, stage_on_b, s);
 
 	o.spot_enabled = a.spot_enabled || b.spot_enabled;
 	float asp = a.spot_enabled ? 1.0f : 0.0f;
 	float bsp = b.spot_enabled ? 1.0f : 0.0f;
-	o.spot_x = lerpf(a.spot_x, b.spot_x, s);
-	o.spot_y = lerpf(a.spot_y, b.spot_y, s);
-	o.spot_radius = lerpf(a.spot_radius, b.spot_radius, s);
-	o.spot_softness = lerpf(a.spot_softness, b.spot_softness, s);
-	o.spot_aspect = lerpf(a.spot_aspect, b.spot_aspect, s);
+	const bool spot_on_a = a.spot_enabled && (a.spot_outside_darkness > 0.001f || a.spot_intensity > 0.001f ||
+						  a.spot_beam_haze > 0.001f);
+	const bool spot_on_b = b.spot_enabled && (b.spot_outside_darkness > 0.001f || b.spot_intensity > 0.001f ||
+						  b.spot_beam_haze > 0.001f);
+	o.spot_x = lerp_geom_active(a.spot_x, spot_on_a, b.spot_x, spot_on_b, s);
+	o.spot_y = lerp_geom_active(a.spot_y, spot_on_a, b.spot_y, spot_on_b, s);
+	o.spot_radius = lerp_geom_active(a.spot_radius, spot_on_a, b.spot_radius, spot_on_b, s);
+	o.spot_softness = lerp_geom_active(a.spot_softness, spot_on_a, b.spot_softness, spot_on_b, s);
+	o.spot_aspect = lerp_geom_active(a.spot_aspect, spot_on_a, b.spot_aspect, spot_on_b, s);
 	o.spot_outside_darkness = lerpf(a.spot_outside_darkness * asp, b.spot_outside_darkness * bsp, s);
 	o.spot_intensity = lerpf(a.spot_intensity * asp, b.spot_intensity * bsp, s);
 	o.spot_beam_haze = lerpf(a.spot_beam_haze * asp, b.spot_beam_haze * bsp, s);
-	o.spot_color = lerp_color(a.spot_color, b.spot_color, s);
+	o.spot_color = lerp_color_active(a.spot_color, spot_on_a, b.spot_color, spot_on_b, s);
 
-	if (t >= 0.999f) {
-		o.sculpture_enabled = b.sculpture_enabled;
-		o.depth_enabled = b.depth_enabled;
-		o.integration_enabled = b.integration_enabled;
-		o.light_fx_enabled = b.light_fx_enabled;
-		o.lens_enabled = b.lens_enabled;
-		o.color_enabled = b.color_enabled;
-		o.special_fx_enabled = b.special_fx_enabled;
-		o.stage_enabled = b.stage_enabled;
-		o.spot_enabled = b.spot_enabled;
-	}
 	return o;
 }
 

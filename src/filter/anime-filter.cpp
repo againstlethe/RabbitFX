@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace ovfx {
 
@@ -334,8 +335,8 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 
 	const bool want_auto_adapt = auto_adapt_pending_.load(std::memory_order_acquire);
 
-	// True zero-cost GPU/CPU bypass when reset to clean or master_strength == 0
-	if (cached_is_passthrough_ && !want_auto_adapt) {
+	// True zero-cost GPU/CPU bypass when reset to clean or master_strength == 0 (skip bypass during BG/FG crossfade!)
+	if (cached_is_passthrough_ && !want_auto_adapt && !graph_.is_crossfading()) {
 		obs_source_t *parent = obs_filter_get_parent(context_);
 		bool is_scene = parent && (obs_scene_from_source(parent) != nullptr) && (target == parent);
 		last_is_scene_mode_.store(is_scene, std::memory_order_relaxed);
@@ -537,6 +538,220 @@ bool AnimeFilter::apply_params_to_instance(void *handle, const FxParams &params,
 		}
 	}
 	return true;
+}
+
+bool AnimeFilter::update_morph_target_layers(void *handle, const std::string &ui_bypass,
+					     const std::string &blur_bypass, const std::string &layer_blurs,
+					     const std::string &layer_exposures, bool persist_to_obs)
+{
+	obs_source_t *ctx = nullptr;
+	FxParams persist_snapshot{};
+	{
+		std::lock_guard<std::mutex> lock(g_registry_mutex);
+		auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+		if (it == g_instances.end())
+			return false;
+
+		AnimeFilter *f = *it;
+		ctx = f->context_;
+		{
+			std::lock_guard<std::mutex> plock(f->params_mutex_);
+			f->morph_target_.ui_bypass_sources = ui_bypass;
+			f->morph_target_.blur_bypass_sources = blur_bypass;
+			f->morph_target_.layer_blur_overrides = layer_blurs;
+			f->morph_target_.layer_exposure_overrides = layer_exposures;
+
+			// Keep bypass tags active immediately while smoothly morphing per-layer blurs/exposures
+			f->current_params_.ui_bypass_sources = ui_bypass;
+			f->current_params_.blur_bypass_sources = blur_bypass;
+			if (f->morph_progress_ >= 1.0f) {
+				f->current_params_.layer_blur_overrides = layer_blurs;
+				f->current_params_.layer_exposure_overrides = layer_exposures;
+				f->morph_from_ = f->morph_target_;
+			} else {
+				f->current_params_ = lerp_params(f->morph_from_, f->morph_target_, f->morph_progress_);
+				f->current_params_.ui_bypass_sources = ui_bypass;
+				f->current_params_.blur_bypass_sources = blur_bypass;
+			}
+			persist_snapshot = f->morph_target_;
+			++f->params_revision_;
+		}
+	}
+
+	if (persist_to_obs && ctx) {
+		obs_data_t *s = obs_source_get_settings(ctx);
+		if (s) {
+			save_to_obs_data(persist_snapshot, s);
+			obs_data_release(s);
+		}
+	}
+	return true;
+}
+
+bool AnimeFilter::snapshot_layers_for_crossfade(void *handle, float duration_sec)
+{
+	if (!handle || duration_sec <= 0.01f)
+		return false;
+
+	bool ok = false;
+	obs_enter_graphics();
+	{
+		std::lock_guard<std::mutex> lock(g_registry_mutex);
+		auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+		if (it != g_instances.end()) {
+			AnimeFilter *f = *it;
+			uint32_t w = f->splitter_.last_scene_width();
+			uint32_t h = f->splitter_.last_scene_height();
+			if (w == 0 || h == 0) {
+				w = f->last_width_.load(std::memory_order_relaxed);
+				h = f->last_height_.load(std::memory_order_relaxed);
+			}
+			if (w > 0 && h > 0 && f->graph_.is_ready()) {
+				f->graph_.snapshot_layers_for_crossfade(f->splitter_.last_bg_texture(),
+									f->splitter_.last_fg_texture(), w, h,
+									duration_sec);
+				ok = f->graph_.is_crossfading();
+			}
+		}
+	}
+	obs_leave_graphics();
+	return ok;
+}
+
+void *AnimeFilter::find_filter_on_source(obs_source_t *parent_source)
+{
+	if (!parent_source)
+		return nullptr;
+	std::lock_guard<std::mutex> lock(g_registry_mutex);
+	for (AnimeFilter *f : g_instances) {
+		if (obs_filter_get_parent(f->context_) == parent_source)
+			return f;
+	}
+	return nullptr;
+}
+
+namespace {
+
+void *find_nested_filter_recursive(obs_scene_t *scene, int depth)
+{
+	if (!scene || depth > 4)
+		return nullptr;
+
+	struct WalkCtx {
+		void *found = nullptr;
+		int depth = 0;
+	} ctx{nullptr, depth};
+
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *p) -> bool {
+			auto *c = static_cast<WalkCtx *>(p);
+			if (c->found)
+				return false;
+			obs_source_t *src = obs_sceneitem_get_source(item);
+			if (!src || obs_source_removed(src))
+				return true;
+			if (void *direct = AnimeFilter::find_filter_on_source(src)) {
+				c->found = direct;
+				return false;
+			}
+			if (obs_scene_t *sub = obs_scene_from_source(src)) {
+				if (void *nf = find_nested_filter_recursive(sub, c->depth + 1)) {
+					c->found = nf;
+					return false;
+				}
+			} else if (obs_scene_t *grp = obs_group_from_source(src)) {
+				if (void *nf = find_nested_filter_recursive(grp, c->depth + 1)) {
+					c->found = nf;
+					return false;
+				}
+			}
+			return true;
+		},
+		&ctx);
+	return ctx.found;
+}
+
+} // namespace
+
+void *AnimeFilter::find_filter_for_scene(obs_source_t *scene_src, bool *out_is_nested)
+{
+	if (out_is_nested)
+		*out_is_nested = false;
+	if (!scene_src)
+		return nullptr;
+
+	if (void *direct = find_filter_on_source(scene_src))
+		return direct;
+
+	obs_scene_t *scene = obs_scene_from_source(scene_src);
+	if (!scene)
+		return nullptr;
+
+	if (void *nested = find_nested_filter_recursive(scene, 0)) {
+		if (out_is_nested)
+			*out_is_nested = true;
+		return nested;
+	}
+	return nullptr;
+}
+
+void *AnimeFilter::attach_filter_to_scene(obs_source_t *scene_src, const FxParams *seed_params,
+					  const FxParams *preset_params)
+{
+	if (!scene_src)
+		return nullptr;
+	if (void *existing = find_filter_on_source(scene_src))
+		return existing;
+
+	FxParams init = preset_params ? *preset_params : FxParams{};
+	if (seed_params) {
+		init.quality_tier = seed_params->quality_tier;
+		init.morph_duration = seed_params->morph_duration;
+
+		// Auto-carry matching character & bypass source names that also exist in the target scene
+		if (obs_scene_t *scene = obs_scene_from_source(scene_src)) {
+			std::unordered_set<std::string> scene_names;
+			obs_scene_enum_items(
+				scene,
+				[](obs_scene_t *, obs_sceneitem_t *item, void *p) -> bool {
+					auto *names = static_cast<std::unordered_set<std::string> *>(p);
+					if (obs_source_t *src = obs_sceneitem_get_source(item)) {
+						if (const char *nm = obs_source_get_name(src); nm && nm[0])
+							names->insert(nm);
+					}
+					return true;
+				},
+				&scene_names);
+
+			auto intersect_list = [&](const std::string &raw) -> std::string {
+				std::vector<std::string> kept;
+				for (const auto &s : split_source_list(raw)) {
+					if (scene_names.count(s) > 0)
+						kept.push_back(s);
+				}
+				return join_source_list(kept);
+			};
+
+			init.character_sources = intersect_list(seed_params->character_sources);
+			init.ui_bypass_sources = intersect_list(seed_params->ui_bypass_sources);
+			init.blur_bypass_sources = intersect_list(seed_params->blur_bypass_sources);
+		}
+	}
+
+	obs_data_t *settings = obs_data_create();
+	set_obs_defaults(settings);
+	save_to_obs_data(init, settings);
+
+	obs_source_t *flt = obs_source_create("rabbitfx_filter", obs_module_text("FilterName"), settings, nullptr);
+	obs_data_release(settings);
+	if (!flt)
+		return nullptr;
+
+	obs_source_filter_add(scene_src, flt);
+	obs_source_release(flt);
+
+	return find_filter_on_source(scene_src);
 }
 
 bool AnimeFilter::request_auto_adapt(void *handle, AutoAdaptCallback cb)

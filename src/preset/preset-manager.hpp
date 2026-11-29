@@ -13,6 +13,7 @@
 #include "../filter/fx-params.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ovfx {
@@ -82,11 +83,25 @@ public:
 	// Convert FxParams <-> JSON string (used for .ovfxpreset files)
 	static bool parse_preset_file(const std::string &file_path, bool is_builtin, PresetEntry &out);
 
+	// Per-OBS-Scene preset bindings (persisted in %LOCALAPPDATA%/rabbitfx/scene_presets.json)
+	std::string get_scene_preset(const std::string &collection, const std::string &scene_name) const;
+	void set_scene_preset(const std::string &collection, const std::string &scene_name,
+			      const std::string &preset_id);
+	std::unordered_map<std::string, std::string> get_collection_scene_presets(const std::string &collection) const;
+	bool auto_follow_scene() const;
+	void set_auto_follow_scene(bool enabled);
+
 private:
 	PresetManager() = default;
 	void scan_directory(const std::string &dir_path, bool is_builtin);
+	void ensure_scene_bindings_loaded() const;
+	void save_scene_bindings() const;
+	std::string scene_bindings_path() const;
 
 	std::vector<PresetEntry> presets_;
+	mutable bool scene_bindings_loaded_ = false;
+	mutable bool auto_follow_scene_ = true;
+	mutable std::unordered_map<std::string, std::unordered_map<std::string, std::string>> scene_bindings_;
 };
 
 } // namespace ovfx

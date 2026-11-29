@@ -90,9 +90,11 @@ void RenderGraph::cache_effect_params()
 		return e ? gs_effect_get_param_by_name(e, n) : nullptr;
 	};
 
+	prep_p_.image = gp(eff_prep_, "image");
 	prep_p_.layer_bg = gp(eff_prep_, "layer_bg");
 	prep_p_.layer_char = gp(eff_prep_, "layer_char");
 	prep_p_.layer_fg = gp(eff_prep_, "layer_fg");
+	prep_p_.xfade_alpha = gp(eff_prep_, "xfade_alpha");
 
 	bokeh_p_.image = gp(eff_bokeh_, "image");
 	bokeh_p_.texel_size = gp(eff_bokeh_, "texel_size");
@@ -283,6 +285,13 @@ void RenderGraph::destroy_buffers()
 	fg_dof_.destroy();
 	merged_lin_.destroy();
 	pre_warp_.destroy();
+	xfade_prev_bg_.destroy();
+	xfade_prev_fg_.destroy();
+	xfade_blended_bg_.destroy();
+	xfade_blended_fg_.destroy();
+	xfade_active_ = false;
+	xfade_has_prev_bg_ = false;
+	xfade_has_prev_fg_ = false;
 
 	for (auto &rt : bg_env_down_)
 		rt.destroy();
@@ -307,6 +316,10 @@ void RenderGraph::reclaim_idle_buffers()
 	fg_dof_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
 	merged_lin_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
 	pre_warp_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
+	xfade_prev_bg_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
+	xfade_prev_fg_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
+	xfade_blended_bg_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
+	xfade_blended_fg_.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
 
 	for (auto &rt : bg_env_down_)
 		rt.reclaim_if_idle(frame_counter_, kIdleReclaimFrames);
@@ -333,6 +346,59 @@ void RenderGraph::tick_passthrough_reclaim()
 	if ((frame_counter_ % 60) == 0) {
 		reclaim_idle_buffers();
 	}
+}
+
+void RenderGraph::snapshot_layers_for_crossfade(gs_texture_t *bg_tex, gs_texture_t *fg_tex, uint32_t width,
+						uint32_t height, float duration_sec)
+{
+	if (!effects_loaded_ || width == 0 || height == 0 || duration_sec <= 0.01f)
+		return;
+
+	handle_resize(width, height);
+
+	// If already mid-crossfade (rapid preset clicking), capture the current mid-dissolve output so there is zero pop!
+	gs_texture_t *src_bg = bg_tex;
+	gs_texture_t *src_fg = fg_tex;
+	if (xfade_active_) {
+		if (xfade_blended_bg_.rt) {
+			if (gs_texture_t *bt = gs_texrender_get_texture(xfade_blended_bg_.rt))
+				src_bg = bt;
+		}
+		if (xfade_blended_fg_.rt) {
+			if (gs_texture_t *ft = gs_texrender_get_texture(xfade_blended_fg_.rt))
+				src_fg = ft;
+		}
+	}
+
+	gs_effect_t *def_eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	gs_eparam_t *def_img = def_eff ? gs_effect_get_param_by_name(def_eff, "image") : nullptr;
+	if (!def_eff || !def_img)
+		return;
+
+	auto copy_tex = [&](gs_texture_t *src, ManagedRT &dst) -> bool {
+		if (!src)
+			return false;
+		gs_texrender_t *rt = dst.acquire(GS_RGBA, frame_counter_);
+		if (!begin_pass(rt, width, height))
+			return false;
+		gs_enable_depth_test(false);
+		gs_set_cull_mode(GS_NEITHER);
+		while (gs_effect_loop(def_eff, "Draw")) {
+			gs_effect_set_texture(def_img, src);
+			gs_draw_sprite(src, 0, width, height);
+		}
+		gs_texrender_end(rt);
+		return true;
+	};
+
+	gs_blend_state_push();
+	xfade_has_prev_bg_ = copy_tex(src_bg, xfade_prev_bg_);
+	xfade_has_prev_fg_ = copy_tex(src_fg, xfade_prev_fg_);
+	gs_blend_state_pop();
+
+	xfade_duration_ = std::clamp(duration_sec, 0.20f, 4.0f);
+	xfade_start_ = std::chrono::steady_clock::now();
+	xfade_active_ = xfade_has_prev_bg_ || xfade_has_prev_fg_;
 }
 
 void RenderGraph::destroy()
@@ -496,6 +562,8 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	gs_texture_t *raw_ch = buckets.has_character && buckets.character ? buckets.character : dummy_black_tex_;
 	gs_texture_t *raw_fg = buckets.has_fg && buckets.fg ? buckets.fg : dummy_black_tex_;
 	gs_texture_t *raw_ui = buckets.has_ui && buckets.ui ? buckets.ui : dummy_black_tex_;
+	bool eff_has_bg = buckets.has_bg;
+	bool eff_has_fg = buckets.has_fg;
 
 	const bool sculpt = params.sculpture_enabled;
 	const float integ_mix = std::max(params.integration_mix, 0.0f);
@@ -505,6 +573,59 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		(params.quality_tier == static_cast<int>(QualityTier::Lite)) ? "BokehDisk16" : "BokehDisk32";
 
 	gs_blend_state_push();
+
+	// =========================================================================
+	// OPTIONAL LINEAR-LIGHT BG/FG LAYER CROSSFADE (Active ONLY while swapping preset layers!)
+	// Character stays 100% live 60fps with ZERO ghosting; only BG & FG smoothly dissolve in linear light.
+	// =========================================================================
+	if (xfade_active_) {
+		float raw_t = std::chrono::duration<float>(t0 - xfade_start_).count() / std::max(xfade_duration_, 0.05f);
+		if (raw_t >= 1.0f) {
+			xfade_active_ = false;
+			xfade_has_prev_bg_ = false;
+			xfade_has_prev_fg_ = false;
+		} else {
+			raw_t = std::clamp(raw_t, 0.0f, 1.0f);
+			float u = 1.0f - std::pow(1.0f - raw_t, 1.22f);
+			float alpha = u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
+
+			if (xfade_has_prev_bg_ || eff_has_bg) {
+				gs_texture_t *prev_bg_tex =
+					(xfade_has_prev_bg_ && xfade_prev_bg_.rt)
+						? gs_texrender_get_texture(xfade_prev_bg_.rt)
+						: dummy_black_tex_;
+				gs_texrender_t *bl_rt = xfade_blended_bg_.acquire(GS_RGBA, frame_counter_);
+				if (prev_bg_tex && begin_pass(bl_rt, width, height)) {
+					set_tex(prep_p_.image, prev_bg_tex);
+					set_tex(prep_p_.layer_bg, raw_bg);
+					set_float(prep_p_.xfade_alpha, alpha);
+					end_pass(bl_rt, eff_prep_, "CrossfadeLayer", width, height);
+					if (gs_texture_t *bt = gs_texrender_get_texture(bl_rt)) {
+						raw_bg = bt;
+						eff_has_bg = true;
+					}
+				}
+			}
+
+			if (xfade_has_prev_fg_ || eff_has_fg) {
+				gs_texture_t *prev_fg_tex =
+					(xfade_has_prev_fg_ && xfade_prev_fg_.rt)
+						? gs_texrender_get_texture(xfade_prev_fg_.rt)
+						: dummy_black_tex_;
+				gs_texrender_t *bl_rt = xfade_blended_fg_.acquire(GS_RGBA, frame_counter_);
+				if (prev_fg_tex && begin_pass(bl_rt, width, height)) {
+					set_tex(prep_p_.image, prev_fg_tex);
+					set_tex(prep_p_.layer_bg, raw_fg);
+					set_float(prep_p_.xfade_alpha, alpha);
+					end_pass(bl_rt, eff_prep_, "CrossfadeLayer", width, height);
+					if (gs_texture_t *ft = gs_texrender_get_texture(bl_rt)) {
+						raw_fg = ft;
+						eff_has_fg = true;
+					}
+				}
+			}
+		}
+	}
 
 	// =========================================================================
 	// OPTIONAL PASS 0: Original Reference (ONLY when A/B compare or master_strength < 1.0)
@@ -527,8 +648,12 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	// =========================================================================
 	auto run_iris_aperture_blur = [&](gs_texture_t *raw_src, ManagedRT &out_slot, float blur_px, float boost,
 					  float px_off_x, float px_off_y, gs_texture_t *&out_tex, bool &out_linear) {
+		// Keep full-res below 2.2 px so transitioning blur from 0.0 -> 8.0 px has ZERO half-res sharpness pop!
 		const uint32_t dof_div =
-			(params.quality_tier < static_cast<int>(QualityTier::Cinema) || blur_px >= 6.0f) ? 2u : 1u;
+			(blur_px < 2.2f)
+				? 1u
+				: ((params.quality_tier < static_cast<int>(QualityTier::Cinema) || blur_px >= 6.0f) ? 2u
+														    : 1u);
 		const uint32_t dw = std::max(width / dof_div, 2u);
 		const uint32_t dh = std::max(height / dof_div, 2u);
 
@@ -567,7 +692,7 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 
 	gs_texture_t *bg_input_tex = raw_bg;
 	bool bg_is_linear = false;
-	if (buckets.has_bg && !buckets.bg_blur_handled && params.depth_enabled && params.bg_blur_radius > 0.05f &&
+	if (eff_has_bg && !buckets.bg_blur_handled && params.depth_enabled && params.bg_blur_radius > 0.05f &&
 	    buckets.is_scene_mode && buckets.has_character) {
 		run_iris_aperture_blur(raw_bg, bg_dof_, params.bg_blur_radius, params.bg_bokeh_boost, bg_bx, bg_by,
 				       bg_input_tex, bg_is_linear);
@@ -575,13 +700,13 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 
 	gs_texture_t *fg_input_tex = raw_fg;
 	bool fg_is_linear = false;
-	if (buckets.has_fg && !buckets.fg_blur_handled && params.depth_enabled && params.fg_blur_radius > 0.05f) {
+	if (eff_has_fg && !buckets.fg_blur_handled && params.depth_enabled && params.fg_blur_radius > 0.05f) {
 		run_iris_aperture_blur(raw_fg, fg_dof_, params.fg_blur_radius, params.fg_bokeh_boost, fg_bx, fg_by,
 				       fg_input_tex, fg_is_linear);
 	}
 
 	// Ultra-compact 2-pass 1/8 -> 1/16 BG Env in 4B/px R10G10B10A2 (hardware bilinear makes 1/16 silky smooth!)
-	const bool need_bg_env = buckets.has_bg && buckets.has_character && params.integration_enabled &&
+	const bool need_bg_env = eff_has_bg && buckets.has_character && params.integration_enabled &&
 				 ((params.light_wrap_strength * integ_mix > 0.001f && params.light_wrap_bg_tint > 0.001f) ||
 				  (params.rim_strength * integ_mix > 0.001f && params.rim_bg_modulate > 0.001f) ||
 				  params.bg_color_match * integ_mix > 0.001f ||
@@ -617,7 +742,7 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	const bool need_followspot = params.spot_enabled &&
 				     (params.spot_outside_darkness > 0.001f || params.spot_intensity > 0.001f);
 
-	const bool need_bg_lit = buckets.has_bg &&
+	const bool need_bg_lit = eff_has_bg &&
 				 (need_followspot || std::abs(params.bg_exposure) > 0.001f ||
 				  (sculpt && (params.bg_ambient_dim > 0.001f || params.key_pool_strength > 0.001f)) ||
 				  (buckets.has_character && params.integration_enabled &&
@@ -629,18 +754,18 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		buckets.has_character &&
 		(need_followspot || std::abs(params.char_exposure) > 0.001f ||
 		 (sculpt && (params.char_ambient_dim > 0.001f || params.char_dir_shade > 0.001f ||
-			     params.key_pool_strength > 0.001f || (!buckets.has_bg && params.bg_ambient_dim > 0.001f))) ||
+			     params.key_pool_strength > 0.001f || (!eff_has_bg && params.bg_ambient_dim > 0.001f))) ||
 		 (params.integration_enabled &&
 		  (params.light_wrap_strength * integ_mix > 0.001f || params.rim_strength * integ_mix > 0.001f ||
 		   params.color_trace_strength * integ_mix > 0.001f || params.edge_soften * integ_mix > 0.001f ||
 		   params.black_lift > 0.0005f || params.shadow_tint_strength > 0.001f ||
-		   (buckets.has_bg && params.bg_color_match * integ_mix > 0.001f))));
+		   (eff_has_bg && params.bg_color_match * integ_mix > 0.001f))));
 
 	gs_texrender_t *merged_rt = merged_lin_.acquire(GS_RGBA16F, frame_counter_);
 	if (begin_pass(merged_rt, width, height)) {
 		const bool integ = params.integration_enabled;
 		float eff_char_dim = sculpt
-					     ? (buckets.has_bg
+					     ? (eff_has_bg
 							? params.char_ambient_dim
 							: std::max(params.char_ambient_dim, params.bg_ambient_dim * 0.85f))
 					     : 0.0f;
@@ -655,9 +780,9 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		set_vec3_color(scene_p_.light_color, params.light_color, true);
 		set_vec3_color(scene_p_.shadow_color, params.shadow_color, true);
 
-		set_float(scene_p_.has_bg_layer, buckets.has_bg ? 1.0f : 0.0f);
+		set_float(scene_p_.has_bg_layer, eff_has_bg ? 1.0f : 0.0f);
 		set_float(scene_p_.has_char_layer, buckets.has_character ? 1.0f : 0.0f);
-		set_float(scene_p_.has_fg_layer, buckets.has_fg ? 1.0f : 0.0f);
+		set_float(scene_p_.has_fg_layer, eff_has_fg ? 1.0f : 0.0f);
 		set_float(scene_p_.has_bg_env, need_bg_env ? 1.0f : 0.0f);
 		set_float(scene_p_.bg_is_linear, bg_is_linear ? 1.0f : 0.0f);
 		set_float(scene_p_.fg_is_linear, fg_is_linear ? 1.0f : 0.0f);

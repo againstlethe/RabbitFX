@@ -81,6 +81,12 @@ public:
 	// Called during zero-cost passthrough bypass so unused bucket RTs release VRAM after ~3 seconds
 	void tick_passthrough_reclaim();
 
+	// Read-only accessors for GPU BG/FG crossfade snapshots (must be called inside obs_enter_graphics())
+	gs_texture_t *last_bg_texture() const { return bg_rt_.rt ? gs_texrender_get_texture(bg_rt_.rt) : nullptr; }
+	gs_texture_t *last_fg_texture() const { return fg_rt_.rt ? gs_texrender_get_texture(fg_rt_.rt) : nullptr; }
+	uint32_t last_scene_width() const { return last_scene_w_; }
+	uint32_t last_scene_height() const { return last_scene_h_; }
+
 private:
 	static constexpr uint64_t kIdleReclaimFrames = 180;
 

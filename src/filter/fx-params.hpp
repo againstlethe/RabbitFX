@@ -79,7 +79,7 @@ struct FxParams {
 	bool ab_compare_enabled = false;
 	float ab_split_pos = 0.5f;
 	std::string active_preset_id;
-	float morph_duration = 0.55f;
+	float morph_duration = 0.90f;
 
 	// --- V3 Beginner Quick Macro Controls (直觉宏观控制：小白第一眼就能调准！) ---
 	float char_exposure = -0.35f;    // -2.0 .. +1.0 EV: 直接控制人物明暗！

@@ -17,6 +17,7 @@
 #include <graphics/graphics.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -44,6 +45,12 @@ public:
 
 	// Called during zero-cost passthrough bypass so unused RTs reclaim VRAM after ~3 seconds
 	void tick_passthrough_reclaim();
+
+	// Captures current BG & FG textures for silky linear-light layer crossfade when preset layers swap
+	// (Character stays 100% live 60fps with ZERO ghosting!). Must be called inside obs_enter_graphics().
+	void snapshot_layers_for_crossfade(gs_texture_t *bg_tex, gs_texture_t *fg_tex, uint32_t width, uint32_t height,
+					   float duration_sec);
+	bool is_crossfading() const { return xfade_active_; }
 
 	// GPU-accelerated 32x18 live scene analyzer: reads actual BG + Character textures
 	// and computes punchy, grounded, non-gray cinema integration parameters automatically.
@@ -83,9 +90,11 @@ private:
 	};
 
 	struct PrepParams {
+		gs_eparam_t *image = nullptr;
 		gs_eparam_t *layer_bg = nullptr;
 		gs_eparam_t *layer_char = nullptr;
 		gs_eparam_t *layer_fg = nullptr;
+		gs_eparam_t *xfade_alpha = nullptr;
 	};
 
 	struct BokehParams {
@@ -317,6 +326,17 @@ private:
 	ManagedRT fg_dof_;     // Lazy half-res/full-res RGBA16F (only when fg_blur_radius > 0)
 	ManagedRT merged_lin_; // THE single full-res RGBA16F scene buffer (16 MB @1080p)
 	ManagedRT pre_warp_;   // Lazy RGBA16F ONLY when geometric UV warp (Fisheye/CRT/Glitch/Wave) + Glow/Atmos active
+
+	// Lazy BG & FG linear-light crossfade buffers (allocated ONLY during layer swaps, reclaimed after 3s idle!)
+	ManagedRT xfade_prev_bg_;
+	ManagedRT xfade_prev_fg_;
+	ManagedRT xfade_blended_bg_;
+	ManagedRT xfade_blended_fg_;
+	bool xfade_active_ = false;
+	bool xfade_has_prev_bg_ = false;
+	bool xfade_has_prev_fg_ = false;
+	float xfade_duration_ = 0.90f;
+	std::chrono::steady_clock::time_point xfade_start_{};
 
 	// Compact 4B/px R10G10B10A2 ambient env down chain (1/8 -> 1/16, ~0.16 MB total!)
 	std::array<ManagedRT, kEnvLevels> bg_env_down_{};

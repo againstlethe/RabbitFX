@@ -47,6 +47,18 @@ public:
 	static std::vector<SceneItemSummary> get_instance_scene_items(void *handle);
 	static bool apply_params_to_instance(void *handle, const FxParams &params, bool morph,
 					     bool persist_to_obs = true);
+	// Updates layer bypass/blur/exposure targets on an active morph WITHOUT aborting or snapping morph_progress_
+	static bool update_morph_target_layers(void *handle, const std::string &ui_bypass,
+					       const std::string &blur_bypass, const std::string &layer_blurs,
+					       const std::string &layer_exposures, bool persist_to_obs = true);
+	// Captures current BG & FG textures for silky GPU linear-light layer crossfade right before swapping layers
+	static bool snapshot_layers_for_crossfade(void *handle, float duration_sec);
+
+	// Multi-scene lookup & 1-click attach helpers (call from UI thread)
+	static void *find_filter_on_source(obs_source_t *parent_source);
+	static void *find_filter_for_scene(obs_source_t *scene_src, bool *out_is_nested = nullptr);
+	static void *attach_filter_to_scene(obs_source_t *scene_src, const FxParams *seed_params = nullptr,
+					    const FxParams *preset_params = nullptr);
 
 	using AutoAdaptCallback = std::function<void(const FxParams &adapted, const std::string &summary)>;
 	static bool request_auto_adapt(void *handle, AutoAdaptCallback cb);

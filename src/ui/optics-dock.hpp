@@ -52,6 +52,9 @@ public slots:
 	void refreshInstances();
 	void refreshPresets();
 	void refreshSceneItems();
+	void refreshSceneBindings();
+	void onObsSceneChanged();
+	void onObsSceneListChanged();
 	void updateTelemetry();
 
 protected:
@@ -119,8 +122,14 @@ private:
 	void updateLightDialFromParams(const FxParams &p);
 
 	void onPresetCardClicked(const QString &preset_id);
-	void startLoadPresetAssets(const PresetEntry &entry);
+	void applyPresetToHandle(void *handle, const PresetEntry &entry, bool is_active_ui, bool allow_assets,
+				 bool record_undo, bool morph);
+	void startLoadPresetAssets(void *target_handle, const PresetEntry &entry, bool is_active_ui);
 	void onClearManagedLayersClicked();
+	void onAttachToCurrentSceneClicked();
+	void onBindCurrentPresetToSceneClicked();
+	void syncActiveObsScene(bool apply_scene_binding);
+	void updateSceneContextUi();
 	void onOpenPresetStudioClicked();
 	void onImportPresetClicked();
 	void onSavePresetClicked();
@@ -174,6 +183,8 @@ private:
 	QWidget *ui_container_ = nullptr;
 	QPushButton *lang_btn_ = nullptr;
 	QComboBox *instance_combo_ = nullptr;
+	QPushButton *follow_scene_btn_ = nullptr;
+	QPushButton *quick_attach_btn_ = nullptr;
 	QPushButton *undo_btn_ = nullptr;
 	QPushButton *ab_toggle_btn_ = nullptr;
 	QWidget *ab_slider_bar_ = nullptr;
@@ -187,6 +198,8 @@ private:
 	QPushButton *auto_adapt_btn_ = nullptr;
 	QLabel *auto_adapt_hint_ = nullptr;
 	QComboBox *pack_filter_combo_ = nullptr;
+	QLabel *scene_context_label_ = nullptr;
+	QPushButton *bind_scene_btn_ = nullptr;
 	PillToggleSwitch *auto_load_assets_toggle_ = nullptr;
 	QPushButton *clear_layers_btn_ = nullptr;
 	QWidget *preset_grid_host_ = nullptr;
@@ -213,11 +226,16 @@ private:
 	LightDialWidget *light_dial_ = nullptr;
 	QLineEdit *lut_path_edit_ = nullptr;
 
-	// Tab 3: 图层与画质（含单图层独立镜头模糊）
+	// Tab 3: 图层与画质（含多场景预设绑定 + 单图层独立模糊与明暗）
+	QWidget *scene_bindings_host_ = nullptr;
+	QVBoxLayout *scene_bindings_layout_ = nullptr;
 	QWidget *layer_cards_host_ = nullptr;
 	QVBoxLayout *layer_cards_layout_ = nullptr;
 	std::vector<LayerItemRow> layer_rows_;
 	QComboBox *quality_combo_ = nullptr;
+
+	std::string last_obs_scene_name_;
+	bool active_scene_uses_nested_filter_ = false;
 
 	// Bound controls (auto-synced across tabs & live eyedropper!)
 	std::vector<FloatRow> float_rows_;

@@ -95,7 +95,7 @@ bool download_http_file_winhttp(const std::string &url_utf8, const QString &dest
 		return false;
 	}
 
-	HINTERNET hSession = WinHttpOpen(L"RabbitFX/1.1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+	HINTERNET hSession = WinHttpOpen(L"RabbitFX/1.2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
 					 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!hSession) {
 		err_out = L("初始化 Windows 网络组件 WinHTTP 失败。", "Failed to initialize Windows WinHTTP.");

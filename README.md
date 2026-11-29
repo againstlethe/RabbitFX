@@ -34,9 +34,9 @@ RabbitFX ships in **two native language editions** — and **both editions inclu
 
 | Edition | Installer File | Default Language | Live Switching |
 | :--- | :--- | :--- | :--- |
-| **English Edition** | `RabbitFX-v1.1.0-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Chinese Edition (简体中文版)** | `RabbitFX-v1.1.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.1.0-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
+| **English Edition** | `RabbitFX-v1.2.0-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Chinese Edition (简体中文版)** | `RabbitFX-v1.2.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.2.0-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
 
 Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\language.txt` and stays in sync across OBS restarts.
 
@@ -58,9 +58,11 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
   - Karis Anti-Flicker Dual-Kawase Bloom (`透過光`), Dual-Stage Anime Diffusion (`ディフュージョン`) with Face/White-Hair Clarity Guard, and Film Halation
   - Unified **2D Master Key Light Dial** synchronizing Rim Light, Cast Shadow, Dual Color Para (`色パラ`), Volumetric God Rays, Theatrical Followspot, and Live Stage Lighting
   - Center-Protected Radial Chromatic Aberration, Optical $\cos^4$ Tinted Vignette, Anti-Banding Film Grain, Special FX (CRT / Fisheye / Glitch / VHS / Hologram), Filmic Highlight Roll-Off, and standard **Adobe `.cube` 3D LUT** support
-- **Native Qt6 Workbench Dock & Smart Auto-Adapt**
+- **Native Qt6 Workbench Dock, Per-Scene Presets & Cinema Transitions**
+  - **Multi-Scene Auto-Follow & Per-Scene Presets**: Automatically follows your active OBS scene (`🔗 Auto`), lets you attach RabbitFX to any scene in 1 click (auto-carrying matching character/HUD bindings), and lets you assign a different preset to every OBS scene — working seamlessly for both dedicated per-scene filters and shared nested-scene workflows!
+  - **Silky Zero-Pop Preset Morphing & Ghost-Free BG/FG Dissolve**: Quintic optical easing, linear-light color transitions, OFF→ON/ON→OFF geometry locking, 2-phase 3D LUT crossfade, and real-time GPU linear-light BG & FG layer dissolve while your live VTuber stays 100% crisp at 60fps with zero ghosting!
   - Real-time GPU scene analyzer (**Smart Auto-Adapt**) that samples live background & character frames and generates balanced integration parameters in one click
-  - Full Undo/Redo history (`Ctrl+Z`), **double-click any slider to reset to default**, one-click Reset, smooth **Preset Morphing**, live **A/B Split Wipe Compare**, and real-time GPU render time telemetry
+  - Full Undo/Redo history (`Ctrl+Z`), **double-click any slider to reset to default**, one-click Reset, live **A/B Split Wipe Compare**, and real-time GPU render time telemetry
   - Instant **`中文 / EN`** live language switcher in the Dock header
 - **Open-Source Core + Multi-Layer Cloud Preset Ecosystem**
   - Built-in **Multi-Layer Preset Studio** for authoring and exporting `.ovfxpreset` / `.rfxpreset` files with local or S3 / R2 / CDN background, foreground, and UI layers (with async WinHTTP download, SHA-256 verification, and permanent local caching in `%LOCALAPPDATA%\rabbitfx\cache\`). See [docs/PRESET_PACK_SPEC.en.md](docs/PRESET_PACK_SPEC.en.md).
@@ -73,8 +75,8 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 ### Option 1: Standalone One-Click Installer (Recommended)
 
 1. Download your preferred installer from [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest):
-   - **English**: `RabbitFX-v1.1.0-Setup-x64-en-US.exe`
-   - **简体中文**: `RabbitFX-v1.1.0-Setup-x64-zh-CN.exe`
+   - **English**: `RabbitFX-v1.2.0-Setup-x64-en-US.exe`
+   - **简体中文**: `RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
 2. Run the installer. It automatically detects your OBS Studio installation, offers one-click **Close OBS** / **Launch OBS**, installs the plugin cleanly into `C:\ProgramData\obs-studio\plugins\rabbitfx\`, and registers a standard Windows uninstaller.
 3. Open OBS Studio:
    1. Open **Docks → RabbitFX Workbench** (`停靠窗口 → RabbitFX 摄影工作台`).
@@ -83,7 +85,7 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 
 ### Option 2: Manual Portable Install
 
-Extract `RabbitFX-v1.1.0-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
+Extract `RabbitFX-v1.2.0-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -126,8 +128,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 Outputs are generated in `dist/`:
-- `dist/RabbitFX-v1.1.0-Setup-x64-en-US.exe`
-- `dist/RabbitFX-v1.1.0-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.2.0-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
 
 ---
 

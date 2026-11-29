@@ -169,6 +169,46 @@ std::unordered_map<std::string, float> strip_managed_blurs(const std::unordered_
 	return out;
 }
 
+std::string get_current_obs_collection_name()
+{
+	char *raw = obs_frontend_get_current_scene_collection();
+	if (!raw)
+		return "default";
+	std::string res(raw);
+	bfree(raw);
+	return res.empty() ? "default" : res;
+}
+
+std::string get_current_obs_scene_name()
+{
+	obs_source_t *sc = obs_frontend_get_current_scene();
+	if (!sc)
+		return "";
+	const char *nm = obs_source_get_name(sc);
+	std::string res(nm ? nm : "");
+	obs_source_release(sc);
+	return res;
+}
+
+void on_obs_frontend_event(enum obs_frontend_event event, void *private_data)
+{
+	auto *dock = static_cast<OpticsDock *>(private_data);
+	if (!dock)
+		return;
+	switch (event) {
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED:
+		QMetaObject::invokeMethod(dock, "onObsSceneChanged", Qt::QueuedConnection);
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_RENAMED:
+		QMetaObject::invokeMethod(dock, "onObsSceneListChanged", Qt::QueuedConnection);
+		break;
+	default:
+		break;
+	}
+}
+
 } // namespace
 
 // =============================================================================
@@ -232,6 +272,17 @@ OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
 		"QPushButton#ovfxLangBtn { background: #1B2233; color: #7DD3FC; border: 1px solid #2F3C59; border-radius: 9px; "
 		"font-size: 10px; font-weight: bold; padding: 0 7px; }"
 		"QPushButton#ovfxLangBtn:hover { background: rgba(56, 189, 248, 0.22); border-color: #38BDF8; color: #FFFFFF; }"
+		"QPushButton#ovfxFollowBtn { background: #1B2130; color: #94A3B8; border: 1px solid #2D364B; border-radius: 6px; "
+		"font-size: 11px; padding: 0 7px; }"
+		"QPushButton#ovfxFollowBtn:hover { border-color: #38BDF8; color: #E2E8F0; }"
+		"QPushButton#ovfxFollowBtn:checked { background: rgba(16, 185, 129, 0.20); color: #6EE7B7; border-color: #10B981; font-weight: bold; }"
+		"QPushButton#ovfxQuickAttachBtn { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0EA5E9, stop:1 #6366F1); "
+		"color: #FFFFFF; border: 1px solid rgba(125, 211, 252, 0.45); border-radius: 7px; font-size: 11.5px; font-weight: bold; padding: 0 10px; }"
+		"QPushButton#ovfxQuickAttachBtn:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #38BDF8, stop:1 #818CF8); }"
+		"QPushButton#ovfxBindBtn { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 0 7px; }"
+		"QPushButton#ovfxBindBtn:hover { border-color: #5B7CFA; color: #E2E8F0; }"
+		"QPushButton#ovfxBindBtn:checked { background: rgba(91, 124, 250, 0.24); color: #C7D2FE; border-color: #5B7CFA; font-weight: bold; }"
 		"QPushButton#ovfxMagicBtn { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:0.5 #3B82F6, stop:1 #06B6D4); "
 		"color: #FFFFFF; border: 1px solid rgba(125, 211, 252, 0.45); border-radius: 7px; "
 		"font-size: 12px; font-weight: bold; padding: 0 10px; }"
@@ -298,13 +349,18 @@ OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
 	connect(telemetry_timer_, &QTimer::timeout, this, &OpticsDock::updateTelemetry);
 	telemetry_timer_->start(750);
 
+	obs_frontend_add_event_callback(on_obs_frontend_event, this);
+
 	refreshPresets();
 	refreshInstances();
+	refreshSceneBindings();
+	syncActiveObsScene(false);
 	applyResponsiveLayout(width() > 0 ? width() : 320);
 }
 
 OpticsDock::~OpticsDock()
 {
+	obs_frontend_remove_event_callback(on_obs_frontend_event, this);
 	flushPendingPersist();
 	asset_downloader_.cancel();
 	AnimeFilter::set_registry_changed_callback(nullptr);
@@ -449,21 +505,41 @@ void OpticsDock::buildUi()
 	brand_row->addWidget(lang_btn_);
 	hlay->addLayout(brand_row);
 
-	// 第 2 行：目标滤镜实例选择 + 刷新
+	// 第 2 行：目标滤镜实例选择 + 跟随场景 + 刷新
 	auto *inst_row = new QHBoxLayout();
 	inst_row->setSpacing(5);
 
 	instance_combo_ = new NoWheelComboBox();
 	configure_responsive_combo(instance_combo_);
 
+	follow_scene_btn_ = new QPushButton(LQ("🔗 跟随", "🔗 Auto"));
+	follow_scene_btn_->setObjectName("ovfxFollowBtn");
+	follow_scene_btn_->setCheckable(true);
+	follow_scene_btn_->setChecked(PresetManager::instance().auto_follow_scene());
+	follow_scene_btn_->setFixedHeight(28);
+	follow_scene_btn_->setCursor(Qt::PointingHandCursor);
+	follow_scene_btn_->setToolTip(LQ(
+		"开启后：在 OBS 中切换不同场景时，工作台自动同步到对应场景的滤镜，并自动丝滑切换到该场景绑定的预设",
+		"Auto-follow active OBS scene: switches Workbench to the scene's filter and smoothly morphs to its bound preset"));
+
 	auto *refresh_btn = new QPushButton(LQ("刷新", "Scan"));
-	refresh_btn->setFixedSize(is_en() ? 50 : 44, 28);
+	refresh_btn->setFixedSize(is_en() ? 46 : 42, 28);
 	refresh_btn->setCursor(Qt::PointingHandCursor);
 	refresh_btn->setToolTip(LQ("重新检测已添加本滤镜的 OBS 场景", "Rescan OBS scenes with RabbitFX attached"));
 
 	inst_row->addWidget(instance_combo_, 1);
+	inst_row->addWidget(follow_scene_btn_);
 	inst_row->addWidget(refresh_btn);
 	hlay->addLayout(inst_row);
+
+	// 当切到尚未挂载 RabbitFX 的 OBS 场景时自动浮现的一键开启按钮
+	quick_attach_btn_ = new QPushButton();
+	quick_attach_btn_->setObjectName("ovfxQuickAttachBtn");
+	quick_attach_btn_->setFixedHeight(28);
+	quick_attach_btn_->setMinimumWidth(0);
+	quick_attach_btn_->setCursor(Qt::PointingHandCursor);
+	quick_attach_btn_->setVisible(false);
+	hlay->addWidget(quick_attach_btn_);
 
 	// 第 3 行：全局快捷操作条（撤销 / A/B对比 / 一键重置）
 	auto *act_row = new QHBoxLayout();
@@ -498,7 +574,17 @@ void OpticsDock::buildUi()
 	act_row->addWidget(top_reset_btn, 1);
 	hlay->addLayout(act_row);
 
-	connect(refresh_btn, &QPushButton::clicked, this, &OpticsDock::refreshInstances);
+	connect(refresh_btn, &QPushButton::clicked, this, [this]() {
+		refreshInstances();
+		refreshSceneBindings();
+		syncActiveObsScene(false);
+	});
+	connect(follow_scene_btn_, &QPushButton::toggled, this, [this](bool checked) {
+		PresetManager::instance().set_auto_follow_scene(checked);
+		if (checked)
+			syncActiveObsScene(true);
+	});
+	connect(quick_attach_btn_, &QPushButton::clicked, this, &OpticsDock::onAttachToCurrentSceneClicked);
 	connect(undo_btn_, &QPushButton::clicked, this, &OpticsDock::onUndoClicked);
 	connect(top_reset_btn, &QPushButton::clicked, this, &OpticsDock::onResetAllToClean);
 	connect(instance_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -566,7 +652,13 @@ void OpticsDock::onToggleLanguageClicked()
 	quality_combo_ = nullptr;
 	preset_grid_ = nullptr;
 	preset_actions_grid_ = nullptr;
+	scene_bindings_layout_ = nullptr;
+	scene_bindings_host_ = nullptr;
 	layer_cards_layout_ = nullptr;
+	follow_scene_btn_ = nullptr;
+	quick_attach_btn_ = nullptr;
+	scene_context_label_ = nullptr;
+	bind_scene_btn_ = nullptr;
 	current_preset_cols_ = -1;
 	current_compact_actions_ = -1;
 	current_rig_vertical_ = -1;
@@ -593,6 +685,8 @@ void OpticsDock::onToggleLanguageClicked()
 	PresetManager::instance().reload();
 	refreshPresets();
 	refreshInstances();
+	refreshSceneBindings();
+	syncActiveObsScene(false);
 	updateUndoButtonState();
 	applyResponsiveLayout(width());
 }
@@ -654,9 +748,31 @@ QWidget *OpticsDock::buildQuickTab()
 	// --- 卡片 2：影调与多图层场景预设画廊 ---
 	auto *card2 = new StudioCard(
 		LQ("🎬 场景预设", "🎬 Presets"),
-		LQ("点一下卡片秒换整套氛围；带 ☁ 标志的预设会自动下载并摆好背景和前景，绝不碰你的皮套。",
-		   "Click a card to switch looks instantly. Cards with ☁ auto-fetch & arrange BG/FG layers without touching your avatar."));
+		LQ("点一下卡片丝滑切换氛围与背景/前景；每个 OBS 场景都能独立设置不同预设（可点「绑到此场景」或在「图层设置 → 多场景预设」里统一配置）。",
+		   "Click a card to smoothly dissolve into a new look & BG/FG layers. Each OBS scene can use its own preset (click 'Bind Scene' or configure all scenes under Layers → Per-Scene Presets)."));
 	auto *c2 = card2->bodyLayout();
+
+	// 当前 OBS 场景联动状态条 + 一键绑定到当前场景
+	auto *sc_row = new QHBoxLayout();
+	sc_row->setContentsMargins(0, 0, 0, 1);
+	sc_row->setSpacing(5);
+	scene_context_label_ = new QLabel(LQ("🎬 当前场景：--", "🎬 Active Scene: --"));
+	scene_context_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	scene_context_label_->setStyleSheet("color: #7DD3FC; font-size: 11px; font-weight: 600; background: transparent;");
+
+	bind_scene_btn_ = new QPushButton(LQ("📌 绑到此场景", "📌 Bind Scene"));
+	bind_scene_btn_->setObjectName("ovfxBindBtn");
+	bind_scene_btn_->setCheckable(true);
+	bind_scene_btn_->setFixedHeight(22);
+	bind_scene_btn_->setCursor(Qt::PointingHandCursor);
+	bind_scene_btn_->setToolTip(LQ(
+		"把当前选中的预设绑定到当前 OBS 场景：以后每次在 OBS 切回这个场景时，都会自动丝滑过渡到这个预设",
+		"Bind the current preset to the active OBS scene so switching to this scene always smoothly morphs to it"));
+
+	sc_row->addWidget(scene_context_label_, 1);
+	sc_row->addWidget(bind_scene_btn_);
+	c2->addLayout(sc_row);
+	connect(bind_scene_btn_, &QPushButton::clicked, this, &OpticsDock::onBindCurrentPresetToSceneClicked);
 
 	auto *pack_row = new QHBoxLayout();
 	pack_row->setSpacing(5);
@@ -712,6 +828,14 @@ QWidget *OpticsDock::buildQuickTab()
 	preset_grid_->setContentsMargins(0, 2, 0, 2);
 	preset_grid_->setSpacing(6);
 	c2->addWidget(preset_grid_host_);
+
+	addFloatSlider(
+		c2, LQ("⏱️ 切换平滑时长", "⏱️ Transition Duration"), 0.0f, 3.5f, 2,
+		[](const FxParams &p) { return p.morph_duration; },
+		[](FxParams &p, float v) { p.morph_duration = v; },
+		LQ("切换预设或切场景时，光影、色彩和背景/前景线性溶解过渡的秒数（推荐 0.70~1.30 秒；拉到 0 瞬切）",
+		   "Velvety linear-light morph & BG/FG dissolve duration when switching presets or scenes (0 = instant)"),
+		LQ(" 秒", " s"));
 
 	// S3 云端素材拉取进度条（空闲时隐藏）
 	auto *dl_frame = new QFrame();
@@ -1478,6 +1602,27 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 	lay->setContentsMargins(0, 2, 2, 10);
 	lay->setSpacing(8);
 
+	// --- 多场景专属预设联动卡片 ---
+	auto *scene_card = new StudioCard(
+		LQ("🎬 多场景专属预设", "🎬 Per-Scene Presets"),
+		LQ("给不同 OBS 场景分别指定不同的默认预设：无论是每个场景独立挂滤镜，还是嵌套共用同一个滤镜，在 OBS 切场景都会自动丝滑切换到对应预设。",
+		   "Assign a different preset to each OBS scene. Works seamlessly whether scenes have dedicated filters or share a nested filter — switching scenes in OBS morphs automatically."));
+	auto *slay = scene_card->bodyLayout();
+
+	scene_bindings_host_ = new QWidget();
+	scene_bindings_host_->setStyleSheet("background: transparent;");
+	scene_bindings_layout_ = new QVBoxLayout(scene_bindings_host_);
+	scene_bindings_layout_->setContentsMargins(0, 0, 0, 0);
+	scene_bindings_layout_->setSpacing(5);
+	slay->addWidget(scene_bindings_host_);
+
+	auto *sc_refresh_btn = new QPushButton(LQ("↻ 刷新场景列表", "↻ Refresh Scenes"));
+	sc_refresh_btn->setFixedHeight(26);
+	sc_refresh_btn->setCursor(Qt::PointingHandCursor);
+	connect(sc_refresh_btn, &QPushButton::clicked, this, &OpticsDock::refreshSceneBindings);
+	slay->addWidget(sc_refresh_btn);
+	lay->addWidget(scene_card);
+
 	auto *layer_card = new StudioCard(
 		LQ("📑 图层管理", "📑 Scene Layers"),
 		LQ("每层都能单独调光圈模糊和明暗曝光（双击滑条回默认）；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰，弹幕建议两项都点亮。",
@@ -1546,10 +1691,10 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 	});
 
 	addFloatSlider(
-		play, LQ("⏱️ 切预设渐变", "⏱️ Preset Morph"), 0.0f, 2.5f, 2,
+		play, LQ("⏱️ 切预设渐变", "⏱️ Preset Morph"), 0.0f, 3.5f, 2,
 		[](const FxParams &p) { return p.morph_duration; },
 		[](FxParams &p, float v) { p.morph_duration = v; },
-		LQ("点不同预设卡片时画面丝滑过渡的秒数", "Smooth crossfade duration when switching presets"),
+		LQ("点不同预设卡片或切场景时画面丝滑过渡的秒数", "Smooth crossfade duration when switching presets or scenes"),
 		LQ(" 秒", " s"));
 	addBoolToggle(
 		play, LQ("🫁 镜头呼吸视差", "🫁 Breathing Parallax"),
@@ -1882,71 +2027,104 @@ void OpticsDock::onPresetCardClicked(const QString &preset_id)
 	if (!entry)
 		return;
 
-	++asset_req_gen_;
-	asset_downloader_.cancel();
-	if (dl_progress_box_)
-		dl_progress_box_->setVisible(false);
-
 	const bool auto_assets = auto_load_assets_toggle_ && auto_load_assets_toggle_->isChecked();
+	applyPresetToHandle(active_handle_, *entry, true, auto_assets, true, true);
 
-	preset_desc_label_->setText(
-		LQ("已选用【%1】%2", "Applied [%1] %2")
-			.arg(QString::fromStdString(entry->pack_name), QString::fromStdString(entry->description)));
-	preset_desc_label_->setVisible(true);
+	// If the active OBS scene already had a bound preset rule, keep that binding in sync with the user's new pick
+	const std::string col = get_current_obs_collection_name();
+	const std::string cur_scene = get_current_obs_scene_name();
+	if (!cur_scene.empty() && !PresetManager::instance().get_scene_preset(col, cur_scene).empty()) {
+		PresetManager::instance().set_scene_preset(col, cur_scene, entry->id);
+		refreshSceneBindings();
+	}
+	updateSceneContextUi();
+}
 
-	recordUndoPoint();
+void OpticsDock::applyPresetToHandle(void *handle, const PresetEntry &entry, bool is_active_ui, bool allow_assets,
+				     bool record_undo, bool morph)
+{
+	if (!handle)
+		return;
 
-	FxParams next = entry->params;
-	next.character_sources = working_params_.character_sources;
-	if (auto_assets) {
-		// Preserve user's own bypasses, per-layer blurs & exposures while clearing stale [OVFX] managed entries
-		auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
-		auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
-		auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
-		auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(working_params_.layer_exposure_overrides));
+	FxParams base_p{};
+	if (is_active_ui && handle == active_handle_) {
+		base_p = working_params_;
+	} else if (!AnimeFilter::get_instance_params(handle, base_p)) {
+		return;
+	}
+
+	if (is_active_ui) {
+		++asset_req_gen_;
+		asset_downloader_.cancel();
+		if (dl_progress_box_)
+			dl_progress_box_->setVisible(false);
+		if (preset_desc_label_) {
+			preset_desc_label_->setText(
+				LQ("已选用【%1】%2", "Applied [%1] %2")
+					.arg(QString::fromStdString(entry.pack_name),
+					     QString::fromStdString(entry.description)));
+			preset_desc_label_->setVisible(true);
+		}
+		if (record_undo)
+			recordUndoPoint();
+	}
+
+	FxParams next = entry.params;
+	next.character_sources = base_p.character_sources;
+	if (allow_assets) {
+		auto clean_uis = strip_managed_names(split_source_list(base_p.ui_bypass_sources));
+		auto clean_blurbyp = strip_managed_names(split_source_list(base_p.blur_bypass_sources));
+		auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(base_p.layer_blur_overrides));
+		auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(base_p.layer_exposure_overrides));
 		next.ui_bypass_sources = join_source_list(clean_uis);
 		next.blur_bypass_sources = join_source_list(clean_blurbyp);
 		next.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
 		next.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
 	} else {
-		next.ui_bypass_sources = working_params_.ui_bypass_sources;
-		next.blur_bypass_sources = working_params_.blur_bypass_sources;
-		next.layer_blur_overrides = working_params_.layer_blur_overrides;
-		next.layer_exposure_overrides = working_params_.layer_exposure_overrides;
+		next.ui_bypass_sources = base_p.ui_bypass_sources;
+		next.blur_bypass_sources = base_p.blur_bypass_sources;
+		next.layer_blur_overrides = base_p.layer_blur_overrides;
+		next.layer_exposure_overrides = base_p.layer_exposure_overrides;
 	}
-	next.quality_tier = working_params_.quality_tier;
-	next.ab_compare_enabled = working_params_.ab_compare_enabled;
-	next.ab_split_pos = working_params_.ab_split_pos;
-	next.morph_duration = working_params_.morph_duration;
-	next.active_preset_id = entry->id;
+	next.quality_tier = base_p.quality_tier;
+	next.ab_compare_enabled = base_p.ab_compare_enabled;
+	next.ab_split_pos = base_p.ab_split_pos;
+	next.morph_duration = base_p.morph_duration;
+	next.active_preset_id = entry.id;
 
-	neutral_baseline_ = false;
-	working_params_ = next;
-	syncWidgetsFromParams(working_params_);
-	pushUiParamsToFilter(true, true);
+	if (is_active_ui && handle == active_handle_) {
+		neutral_baseline_ = false;
+		working_params_ = next;
+		syncWidgetsFromParams(working_params_);
+		pushUiParamsToFilter(morph, true);
+	} else {
+		AnimeFilter::apply_params_to_instance(handle, next, morph, true);
+	}
 
-	if (auto_assets) {
-		if (!entry->asset_layers.empty()) {
-			startLoadPresetAssets(*entry);
+	if (allow_assets) {
+		if (!entry.asset_layers.empty()) {
+			startLoadPresetAssets(handle, entry, is_active_ui);
 		} else {
-			int removed = SceneAssetLoader::clear_managed_layers(active_handle_);
-			if (removed > 0)
+			if (morph && next.morph_duration > 0.05f) {
+				AnimeFilter::snapshot_layers_for_crossfade(handle, next.morph_duration);
+			}
+			int removed = SceneAssetLoader::clear_managed_layers(handle);
+			if (removed > 0 && is_active_ui && handle == active_handle_)
 				refreshSceneItems();
 		}
 	}
 }
 
-void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
+void OpticsDock::startLoadPresetAssets(void *target_handle, const PresetEntry &entry, bool is_active_ui)
 {
-	if (!active_handle_ || entry.asset_layers.empty())
+	if (!target_handle || entry.asset_layers.empty())
 		return;
 
 	const uint64_t my_gen = ++asset_req_gen_;
-	void *target_handle = active_handle_;
 	const QString preset_title = QString::fromStdString(entry.name);
 	const int total_layers = static_cast<int>(entry.asset_layers.size());
 
-	if (dl_progress_box_) {
+	if (is_active_ui && dl_progress_box_) {
 		dl_progress_box_->setVisible(true);
 		dl_progress_bar_->setValue(0);
 		dl_status_label_->setText(
@@ -1957,8 +2135,8 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 
 	asset_downloader_.fetch_layers_async(
 		entry.id, entry.asset_layers,
-		[my_gen](int layer_idx, int total, const std::string &layer_name, int pct) {
-			if (!g_dock_instance)
+		[my_gen, is_active_ui](int layer_idx, int total, const std::string &layer_name, int pct) {
+			if (!g_dock_instance || !is_active_ui)
 				return;
 			QString qn = QString::fromStdString(layer_name);
 			int overall = (total > 0) ? (((layer_idx - 1) * 100 + std::clamp(pct, 0, 100)) / total) : 0;
@@ -1979,12 +2157,12 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 				},
 				Qt::QueuedConnection);
 		},
-		[my_gen, target_handle, preset_title](const AssetBatchResult &res) {
+		[my_gen, target_handle, preset_title, is_active_ui](const AssetBatchResult &res) {
 			if (!g_dock_instance)
 				return;
 			QMetaObject::invokeMethod(
 				g_dock_instance,
-				[my_gen, target_handle, preset_title, res]() {
+				[my_gen, target_handle, preset_title, is_active_ui, res]() {
 					if (!g_dock_instance || g_dock_instance->asset_req_gen_ != my_gen)
 						return;
 					if (g_dock_instance->dl_progress_box_)
@@ -1992,7 +2170,7 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 					if (res.cancelled)
 						return;
 					if (!res.ok) {
-						if (g_dock_instance->preset_desc_label_) {
+						if (is_active_ui && g_dock_instance->preset_desc_label_) {
 							g_dock_instance->preset_desc_label_->setText(
 								LQ("⚠ 云端图层载入失败：", "⚠ Cloud layer load failed: ") +
 								QString::fromStdString(res.error_message));
@@ -2000,17 +2178,25 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 						}
 						return;
 					}
-					if (g_dock_instance->active_handle_ != target_handle)
+
+					FxParams target_p{};
+					if (!AnimeFilter::get_instance_params(target_handle, target_p))
 						return;
 
-					auto chars = split_source_list(g_dock_instance->working_params_.character_sources);
-					auto user_uis = strip_managed_names(
-						split_source_list(g_dock_instance->working_params_.ui_bypass_sources));
+					// Snapshot previous BG & FG textures RIGHT BEFORE swapping OBS sources so they
+					// smoothly dissolve in linear light while the live VTuber stays 100% ghost-free!
+					if (target_p.morph_duration > 0.05f) {
+						AnimeFilter::snapshot_layers_for_crossfade(target_handle,
+											   target_p.morph_duration);
+					}
+
+					auto chars = split_source_list(target_p.character_sources);
+					auto user_uis = strip_managed_names(split_source_list(target_p.ui_bypass_sources));
 
 					SceneAssetApplyReport rep = SceneAssetLoader::apply_resolved_layers(
 						target_handle, res.layers, chars, user_uis);
 					if (!rep.ok) {
-						if (g_dock_instance->preset_desc_label_) {
+						if (is_active_ui && g_dock_instance->preset_desc_label_) {
 							g_dock_instance->preset_desc_label_->setText(
 								LQ("⚠ 图层写入场景失败：", "⚠ Failed to insert layers: ") +
 								QString::fromStdString(rep.error_message));
@@ -2020,41 +2206,48 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 					}
 
 					// Merge preset-defined per-layer blurs, exposures & UI bypasses cleanly without clobbering user items
-					auto merged_blurs = strip_managed_blurs(parse_layer_blur_map(
-						g_dock_instance->working_params_.layer_blur_overrides));
+					auto merged_blurs =
+						strip_managed_blurs(parse_layer_blur_map(target_p.layer_blur_overrides));
 					for (const auto &kv : rep.applied_blurs) {
 						merged_blurs[kv.first] = kv.second;
 					}
-					g_dock_instance->working_params_.layer_blur_overrides =
-						serialize_layer_blur_map(merged_blurs);
+					const std::string new_blurs = serialize_layer_blur_map(merged_blurs);
 
-					auto merged_exps = strip_managed_blurs(parse_layer_exposure_map(
-						g_dock_instance->working_params_.layer_exposure_overrides));
+					auto merged_exps = strip_managed_blurs(
+						parse_layer_exposure_map(target_p.layer_exposure_overrides));
 					for (const auto &kv : rep.applied_exposures) {
 						merged_exps[kv.first] = kv.second;
 					}
-					g_dock_instance->working_params_.layer_exposure_overrides =
-						serialize_layer_exposure_map(merged_exps);
+					const std::string new_exps = serialize_layer_exposure_map(merged_exps);
 
-					auto user_blurbyp = strip_managed_names(
-						split_source_list(g_dock_instance->working_params_.blur_bypass_sources));
+					auto user_blurbyp =
+						strip_managed_names(split_source_list(target_p.blur_bypass_sources));
 					for (const auto &u : rep.applied_ui_names) {
 						user_uis.push_back(u);
 						user_blurbyp.push_back(u);
 					}
-					g_dock_instance->working_params_.ui_bypass_sources = join_source_list(user_uis);
-					g_dock_instance->working_params_.blur_bypass_sources = join_source_list(user_blurbyp);
+					const std::string new_uis = join_source_list(user_uis);
+					const std::string new_blurbyp = join_source_list(user_blurbyp);
 
-					g_dock_instance->pushUiParamsToFilter(false, true);
-					g_dock_instance->refreshSceneItems();
+					// Update target layer rules WITHOUT aborting the ongoing smooth morph!
+					AnimeFilter::update_morph_target_layers(target_handle, new_uis, new_blurbyp,
+										new_blurs, new_exps, true);
 
-					if (g_dock_instance->preset_desc_label_) {
+					if (g_dock_instance->active_handle_ == target_handle) {
+						g_dock_instance->working_params_.ui_bypass_sources = new_uis;
+						g_dock_instance->working_params_.blur_bypass_sources = new_blurbyp;
+						g_dock_instance->working_params_.layer_blur_overrides = new_blurs;
+						g_dock_instance->working_params_.layer_exposure_overrides = new_exps;
+						g_dock_instance->refreshSceneItems();
+					}
+
+					if (is_active_ui && g_dock_instance->preset_desc_label_) {
 						QString ui_part = rep.created_ui > 0
 									  ? LQ(" · UI置顶 %1层", " · UI %1").arg(rep.created_ui)
 									  : QString();
 						g_dock_instance->preset_desc_label_->setText(
-							LQ("☁ 已自动载入【%1】：背景 %2层 · 前景 %3层%4（已缓存本地，下次秒开）",
-							   "☁ Loaded [%1]: %2 BG · %3 FG%4 (cached locally for instant switching)")
+							LQ("☁ 已丝滑载入【%1】：背景 %2层 · 前景 %3层%4（已缓存本地，下次秒开）",
+							   "☁ Smoothly loaded [%1]: %2 BG · %3 FG%4 (cached locally for instant switching)")
 								.arg(preset_title)
 								.arg(rep.created_bg)
 								.arg(rep.created_fg)
@@ -2075,6 +2268,10 @@ void OpticsDock::onClearManagedLayersClicked()
 
 	if (!active_handle_)
 		return;
+	if (working_params_.morph_duration > 0.05f) {
+		AnimeFilter::snapshot_layers_for_crossfade(active_handle_,
+							   std::min(working_params_.morph_duration, 0.70f));
+	}
 	int removed = SceneAssetLoader::clear_managed_layers(active_handle_);
 
 	auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
@@ -2085,7 +2282,7 @@ void OpticsDock::onClearManagedLayersClicked()
 	working_params_.blur_bypass_sources = join_source_list(clean_blurbyp);
 	working_params_.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
 	working_params_.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
-	pushUiParamsToFilter(false, true);
+	pushUiParamsToFilter(true, true);
 	refreshSceneItems();
 
 	if (preset_desc_label_) {
@@ -2217,6 +2414,7 @@ void OpticsDock::refreshPresets()
 
 	rebuildPresetCardGrid(current_preset_cols_ > 0 ? current_preset_cols_ : 1);
 	updatePresetCardSelection();
+	refreshSceneBindings();
 }
 
 void OpticsDock::refreshSceneItems()
@@ -2827,6 +3025,7 @@ void OpticsDock::syncWidgetsFromParams(const FxParams &p, QWidget *skip_widget)
 		updateLightDialFromParams(p);
 
 	updatePresetCardSelection();
+	updateSceneContextUi();
 	syncLayerRowsFromParams(p, skip_widget);
 
 	syncing_ui_ = false;
@@ -2953,6 +3152,10 @@ void OpticsDock::onResetAllToClean()
 		dl_progress_box_->setVisible(false);
 
 	recordUndoPoint();
+	if (working_params_.morph_duration > 0.05f) {
+		AnimeFilter::snapshot_layers_for_crossfade(active_handle_,
+							   std::min(working_params_.morph_duration, 0.65f));
+	}
 	int removed_layers = SceneAssetLoader::clear_managed_layers(active_handle_);
 
 	FxParams next = make_neutral_reset_params();
@@ -2978,9 +3181,375 @@ void OpticsDock::onResetAllToClean()
 	if (auto_adapt_hint_)
 		auto_adapt_hint_->setVisible(false);
 	syncWidgetsFromParams(working_params_);
-	pushUiParamsToFilter(false, true);
+	pushUiParamsToFilter(working_params_.morph_duration > 0.05f, true);
 	if (removed_layers > 0)
 		refreshSceneItems();
+}
+
+// =============================================================================
+// Multi-Scene Auto-Follow, 1-Click Attach & Per-Scene Preset Bindings
+// =============================================================================
+
+void OpticsDock::onObsSceneChanged()
+{
+	syncActiveObsScene(true);
+	refreshSceneBindings();
+}
+
+void OpticsDock::onObsSceneListChanged()
+{
+	refreshInstances();
+	syncActiveObsScene(false);
+	refreshSceneBindings();
+}
+
+void OpticsDock::syncActiveObsScene(bool apply_scene_binding)
+{
+	obs_source_t *cur_scene_src = obs_frontend_get_current_scene();
+	if (!cur_scene_src) {
+		last_obs_scene_name_.clear();
+		active_scene_uses_nested_filter_ = false;
+		if (quick_attach_btn_)
+			quick_attach_btn_->setVisible(false);
+		updateSceneContextUi();
+		return;
+	}
+
+	const char *raw_nm = obs_source_get_name(cur_scene_src);
+	const std::string scene_name(raw_nm ? raw_nm : "");
+	const std::string collection = get_current_obs_collection_name();
+	bool is_nested = false;
+	void *scene_handle = AnimeFilter::find_filter_for_scene(cur_scene_src, &is_nested);
+	obs_source_release(cur_scene_src);
+
+	last_obs_scene_name_ = scene_name;
+	active_scene_uses_nested_filter_ = is_nested;
+
+	if (!scene_handle) {
+		if (quick_attach_btn_) {
+			quick_attach_btn_->setText(
+				LQ("＋ 为当前场景「%1」开启 RabbitFX", "+ Enable RabbitFX on \"%1\"")
+					.arg(QString::fromStdString(scene_name)));
+			quick_attach_btn_->setVisible(true);
+		}
+		updateSceneContextUi();
+		return;
+	}
+
+	if (quick_attach_btn_)
+		quick_attach_btn_->setVisible(false);
+
+	const bool follow = PresetManager::instance().auto_follow_scene();
+	if (follow && scene_handle != active_handle_) {
+		int found_idx = -1;
+		if (instance_combo_) {
+			for (int i = 0; i < instance_combo_->count(); ++i) {
+				void *ih = reinterpret_cast<void *>(instance_combo_->itemData(i).value<quintptr>());
+				if (ih == scene_handle) {
+					found_idx = i;
+					break;
+				}
+			}
+		}
+		if (found_idx < 0) {
+			refreshInstances();
+			if (instance_combo_) {
+				for (int i = 0; i < instance_combo_->count(); ++i) {
+					void *ih =
+						reinterpret_cast<void *>(instance_combo_->itemData(i).value<quintptr>());
+					if (ih == scene_handle) {
+						found_idx = i;
+						break;
+					}
+				}
+			}
+		}
+		if (found_idx >= 0 && instance_combo_) {
+			syncing_ui_ = true;
+			instance_combo_->setCurrentIndex(found_idx);
+			active_handle_ = scene_handle;
+			syncing_ui_ = false;
+			clearUndoHistory();
+			loadSelectedInstanceToUi();
+		}
+	}
+
+	// Apply per-scene bound preset smoothly if configured for this OBS scene
+	if (apply_scene_binding && !scene_name.empty()) {
+		const std::string bound_pid = PresetManager::instance().get_scene_preset(collection, scene_name);
+		if (!bound_pid.empty()) {
+			if (const PresetEntry *entry = PresetManager::instance().find_by_id(bound_pid)) {
+				FxParams cur_p{};
+				if (AnimeFilter::get_instance_params(scene_handle, cur_p) &&
+				    cur_p.active_preset_id != entry->id) {
+					const bool auto_assets =
+						auto_load_assets_toggle_ && auto_load_assets_toggle_->isChecked();
+					applyPresetToHandle(scene_handle, *entry, scene_handle == active_handle_,
+							    auto_assets, false, true);
+				}
+			}
+		}
+	}
+
+	updateSceneContextUi();
+}
+
+void OpticsDock::onAttachToCurrentSceneClicked()
+{
+	obs_source_t *cur_scene_src = obs_frontend_get_current_scene();
+	if (!cur_scene_src)
+		return;
+
+	const FxParams *seed = active_handle_ ? &working_params_ : nullptr;
+	void *new_handle = AnimeFilter::attach_filter_to_scene(cur_scene_src, seed, nullptr);
+	obs_source_release(cur_scene_src);
+
+	if (new_handle) {
+		active_handle_ = new_handle;
+		refreshInstances();
+		syncActiveObsScene(true);
+		refreshSceneBindings();
+	}
+}
+
+void OpticsDock::onBindCurrentPresetToSceneClicked()
+{
+	if (!bind_scene_btn_)
+		return;
+	const std::string scene_name = get_current_obs_scene_name();
+	if (scene_name.empty()) {
+		bind_scene_btn_->setChecked(false);
+		return;
+	}
+	const std::string col = get_current_obs_collection_name();
+	const std::string cur_bound = PresetManager::instance().get_scene_preset(col, scene_name);
+	const std::string cur_pid = working_params_.active_preset_id;
+
+	if (!cur_pid.empty() && cur_bound == cur_pid) {
+		// Unbind
+		PresetManager::instance().set_scene_preset(col, scene_name, "");
+	} else if (!cur_pid.empty()) {
+		// Bind active preset to current OBS scene
+		PresetManager::instance().set_scene_preset(col, scene_name, cur_pid);
+	} else {
+		bind_scene_btn_->setChecked(false);
+		if (preset_desc_label_) {
+			preset_desc_label_->setText(
+				LQ("请先点击下方任意预设卡片（或先「保存」当前参数为预设），再点击绑定到当前场景。",
+				   "Pick a preset card below (or click Save first) before binding it to this scene."));
+			preset_desc_label_->setVisible(true);
+		}
+		return;
+	}
+
+	updateSceneContextUi();
+	refreshSceneBindings();
+}
+
+void OpticsDock::updateSceneContextUi()
+{
+	if (!scene_context_label_ || !bind_scene_btn_)
+		return;
+
+	const std::string scene_name = last_obs_scene_name_.empty() ? get_current_obs_scene_name() : last_obs_scene_name_;
+	if (scene_name.empty()) {
+		scene_context_label_->setText(LQ("🎬 当前场景：--", "🎬 Active Scene: --"));
+		bind_scene_btn_->setEnabled(false);
+		bind_scene_btn_->setChecked(false);
+		bind_scene_btn_->setText(LQ("📌 绑到此场景", "📌 Bind Scene"));
+		return;
+	}
+
+	const QString qscene = QString::fromStdString(scene_name);
+	QString mode_tag = active_scene_uses_nested_filter_ ? LQ(" (嵌套)", " (Nested)") : QString();
+	scene_context_label_->setText(LQ("🎬 场景：%1%2", "🎬 Scene: %1%2").arg(qscene, mode_tag));
+
+	const std::string col = get_current_obs_collection_name();
+	const std::string bound_pid = PresetManager::instance().get_scene_preset(col, scene_name);
+	const bool is_bound_to_cur = !bound_pid.empty() && bound_pid == working_params_.active_preset_id;
+
+	bind_scene_btn_->setEnabled(!working_params_.active_preset_id.empty());
+	bind_scene_btn_->setChecked(is_bound_to_cur);
+	bind_scene_btn_->setText(is_bound_to_cur ? LQ("✓ 已绑定", "✓ Bound") : LQ("📌 绑到此场景", "📌 Bind Scene"));
+}
+
+void OpticsDock::refreshSceneBindings()
+{
+	if (!scene_bindings_layout_ || !scene_bindings_host_)
+		return;
+
+	while (QLayoutItem *it = scene_bindings_layout_->takeAt(0)) {
+		if (QWidget *w = it->widget())
+			w->deleteLater();
+		delete it;
+	}
+
+	const std::string collection = get_current_obs_collection_name();
+	const std::string active_scene_name = get_current_obs_scene_name();
+	const auto bindings = PresetManager::instance().get_collection_scene_presets(collection);
+	const auto &presets = PresetManager::instance().presets();
+
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+
+	if (scenes.sources.num == 0) {
+		auto *empty = new QLabel(LQ("暂无 OBS 场景", "No OBS scenes found"), scene_bindings_host_);
+		empty->setAlignment(Qt::AlignCenter);
+		empty->setStyleSheet("color: #7C879E; font-size: 11px; padding: 8px;");
+		scene_bindings_layout_->addWidget(empty);
+		obs_frontend_source_list_free(&scenes);
+		return;
+	}
+
+	for (size_t i = 0; i < scenes.sources.num; ++i) {
+		obs_source_t *sc = scenes.sources.array[i];
+		if (!sc)
+			continue;
+		const char *nm = obs_source_get_name(sc);
+		if (!nm || !nm[0])
+			continue;
+		const std::string scene_name(nm);
+		const bool is_active = (scene_name == active_scene_name);
+
+		bool is_nested = false;
+		void *flt_handle = AnimeFilter::find_filter_for_scene(sc, &is_nested);
+
+		auto *card = new QFrame(scene_bindings_host_);
+		card->setObjectName("ovfxSceneBindCard");
+		card->setStyleSheet(
+			is_active
+				? "QFrame#ovfxSceneBindCard { background: rgba(56, 189, 248, 0.09); border: 1px solid #38BDF8; border-radius: 7px; }"
+				: "QFrame#ovfxSceneBindCard { background: #131722; border: 1px solid #242B3D; border-radius: 7px; }");
+		auto *clay = new QVBoxLayout(card);
+		clay->setContentsMargins(7, 6, 7, 6);
+		clay->setSpacing(4);
+
+		auto *top = new QHBoxLayout();
+		top->setContentsMargins(0, 0, 0, 0);
+		top->setSpacing(5);
+
+		auto *lbl = new QLabel((is_active ? "● " : "") + QString::fromStdString(scene_name));
+		lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		lbl->setToolTip(QString::fromStdString(scene_name));
+		lbl->setStyleSheet(is_active ? "color: #E0F2FE; font-weight: bold; font-size: 11.5px; background: transparent;"
+					     : "color: #CBD5E1; font-size: 11.5px; background: transparent;");
+		top->addWidget(lbl, 1);
+
+		if (flt_handle && !is_nested) {
+			auto *badge = new QLabel(LQ("独立滤镜", "Dedicated"));
+			badge->setStyleSheet(
+				"background: rgba(16, 185, 129, 0.18); color: #6EE7B7; font-size: 10px; "
+				"padding: 1px 6px; border-radius: 6px;");
+			top->addWidget(badge);
+		} else if (flt_handle && is_nested) {
+			auto *badge = new QLabel(LQ("嵌套共用", "Nested"));
+			badge->setStyleSheet(
+				"background: rgba(168, 85, 247, 0.22); color: #D8B4FE; font-size: 10px; "
+				"padding: 1px 6px; border-radius: 6px;");
+			top->addWidget(badge);
+		} else {
+			auto *add_btn = new QPushButton(LQ("+ 开启", "+ Add"));
+			add_btn->setFixedHeight(20);
+			add_btn->setCursor(Qt::PointingHandCursor);
+			add_btn->setStyleSheet(
+				"QPushButton { background: rgba(56, 189, 248, 0.18); color: #7DD3FC; "
+				"border: 1px solid rgba(56, 189, 248, 0.40); border-radius: 5px; font-size: 10px; padding: 0 6px; }"
+				"QPushButton:hover { background: rgba(56, 189, 248, 0.32); color: #FFFFFF; }");
+			add_btn->setToolTip(LQ("一键为该场景添加 RabbitFX 滤镜（自动继承同名角色源）",
+					       "Attach RabbitFX to this scene in 1 click (auto-matches character source)"));
+			connect(add_btn, &QPushButton::clicked, this, [this, scene_name]() {
+				obs_source_t *s = obs_get_source_by_name(scene_name.c_str());
+				if (!s)
+					return;
+				const FxParams *seed = active_handle_ ? &working_params_ : nullptr;
+				AnimeFilter::attach_filter_to_scene(s, seed, nullptr);
+				obs_source_release(s);
+				refreshInstances();
+				syncActiveObsScene(false);
+				QMetaObject::invokeMethod(this, "refreshSceneBindings", Qt::QueuedConnection);
+			});
+			top->addWidget(add_btn);
+		}
+		clay->addLayout(top);
+
+		auto *cb = new NoWheelComboBox();
+		configure_responsive_combo(cb);
+		cb->setFixedHeight(24);
+		cb->addItem(LQ("（不自动指定 — 保持独立）", "(Manual — Keep Independent)"), "");
+
+		std::string current_pid;
+		auto bit = bindings.find(scene_name);
+		if (bit != bindings.end()) {
+			current_pid = bit->second;
+		} else if (flt_handle && !is_nested) {
+			FxParams sp{};
+			if (AnimeFilter::get_instance_params(flt_handle, sp))
+				current_pid = sp.active_preset_id;
+		}
+
+		int sel_idx = 0;
+		for (const auto &pe : presets) {
+			QString title = QString::fromStdString(pe.name);
+			if (!pe.pack_name.empty()) {
+				title += QString("  [%1]").arg(QString::fromStdString(pe.pack_name));
+			}
+			cb->addItem(title, QString::fromStdString(pe.id));
+			if (pe.id == current_pid)
+				sel_idx = cb->count() - 1;
+		}
+		cb->setCurrentIndex(sel_idx);
+		clay->addWidget(cb);
+
+		connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+			[this, cb, scene_name, collection](int idx) {
+				if (idx < 0)
+					return;
+				const std::string pid = cb->itemData(idx).toString().toStdString();
+				PresetManager::instance().set_scene_preset(collection, scene_name, pid);
+
+				if (!pid.empty()) {
+					if (const PresetEntry *entry = PresetManager::instance().find_by_id(pid)) {
+						obs_source_t *s = obs_get_source_by_name(scene_name.c_str());
+						if (s) {
+							bool nested = false;
+							void *h = AnimeFilter::find_filter_for_scene(s, &nested);
+							if (!h) {
+								// Auto-attach RabbitFX so selecting a preset for ANY scene works out-of-the-box!
+								const FxParams *seed =
+									active_handle_ ? &working_params_ : nullptr;
+								h = AnimeFilter::attach_filter_to_scene(
+									s, seed, &entry->params);
+								nested = false;
+								refreshInstances();
+							}
+							obs_source_release(s);
+
+							if (h) {
+								const bool is_cur_scene =
+									(scene_name == get_current_obs_scene_name());
+								const bool auto_assets =
+									auto_load_assets_toggle_ &&
+									auto_load_assets_toggle_->isChecked();
+								// For dedicated filters always apply immediately; for shared nested filters only apply when that scene is active
+								if (!nested || is_cur_scene) {
+									applyPresetToHandle(h, *entry,
+											    h == active_handle_,
+											    auto_assets,
+											    h == active_handle_,
+											    is_cur_scene);
+								}
+							}
+						}
+					}
+				}
+				updateSceneContextUi();
+				QMetaObject::invokeMethod(this, "refreshSceneBindings", Qt::QueuedConnection);
+			});
+
+		scene_bindings_layout_->addWidget(card);
+	}
+
+	obs_frontend_source_list_free(&scenes);
 }
 
 void OpticsDock::onAutoAdaptClicked()

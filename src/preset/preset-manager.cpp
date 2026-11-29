@@ -742,4 +742,125 @@ bool PresetManager::delete_user_preset(const std::string &id)
 	return ok;
 }
 
+std::string PresetManager::scene_bindings_path() const
+{
+	QDir d(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation));
+	QString dir_path = d.filePath("rabbitfx");
+	QDir().mkpath(dir_path);
+	return QDir(dir_path).filePath("scene_presets.json").toStdString();
+}
+
+void PresetManager::ensure_scene_bindings_loaded() const
+{
+	if (scene_bindings_loaded_)
+		return;
+	scene_bindings_loaded_ = true;
+	scene_bindings_.clear();
+	auto_follow_scene_ = true;
+
+	QFile f(QString::fromStdString(scene_bindings_path()));
+	if (!f.open(QIODevice::ReadOnly))
+		return;
+	QJsonParseError err{};
+	QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+	f.close();
+	if (err.error != QJsonParseError::NoError || !doc.isObject())
+		return;
+
+	QJsonObject root = doc.object();
+	auto_follow_scene_ = root.value("auto_follow_scene").toBool(true);
+	QJsonObject cols = root.value("collections").toObject();
+	for (auto cit = cols.begin(); cit != cols.end(); ++cit) {
+		if (!cit.value().isObject())
+			continue;
+		std::string col_name = cit.key().toStdString();
+		QJsonObject smap = cit.value().toObject();
+		auto &dst = scene_bindings_[col_name];
+		for (auto sit = smap.begin(); sit != smap.end(); ++sit) {
+			QString pid = sit.value().toString("").trimmed();
+			if (!pid.isEmpty())
+				dst[sit.key().toStdString()] = pid.toStdString();
+		}
+	}
+}
+
+void PresetManager::save_scene_bindings() const
+{
+	QJsonObject cols;
+	for (const auto &ckv : scene_bindings_) {
+		if (ckv.second.empty())
+			continue;
+		QJsonObject smap;
+		for (const auto &skv : ckv.second) {
+			if (!skv.first.empty() && !skv.second.empty())
+				smap[QString::fromStdString(skv.first)] = QString::fromStdString(skv.second);
+		}
+		if (!smap.isEmpty())
+			cols[QString::fromStdString(ckv.first)] = smap;
+	}
+
+	QJsonObject root;
+	root["schema"] = "rabbitfx/scene-presets/v1";
+	root["auto_follow_scene"] = auto_follow_scene_;
+	root["collections"] = cols;
+
+	QFile f(QString::fromStdString(scene_bindings_path()));
+	if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+		f.close();
+	}
+}
+
+std::string PresetManager::get_scene_preset(const std::string &collection, const std::string &scene_name) const
+{
+	ensure_scene_bindings_loaded();
+	auto cit = scene_bindings_.find(collection);
+	if (cit == scene_bindings_.end())
+		return "";
+	auto sit = cit->second.find(scene_name);
+	return (sit != cit->second.end()) ? sit->second : "";
+}
+
+void PresetManager::set_scene_preset(const std::string &collection, const std::string &scene_name,
+				     const std::string &preset_id)
+{
+	ensure_scene_bindings_loaded();
+	if (scene_name.empty())
+		return;
+	if (preset_id.empty()) {
+		auto cit = scene_bindings_.find(collection);
+		if (cit != scene_bindings_.end()) {
+			cit->second.erase(scene_name);
+			if (cit->second.empty())
+				scene_bindings_.erase(cit);
+		}
+	} else {
+		scene_bindings_[collection][scene_name] = preset_id;
+	}
+	save_scene_bindings();
+}
+
+std::unordered_map<std::string, std::string>
+PresetManager::get_collection_scene_presets(const std::string &collection) const
+{
+	ensure_scene_bindings_loaded();
+	auto cit = scene_bindings_.find(collection);
+	return (cit != scene_bindings_.end()) ? cit->second : std::unordered_map<std::string, std::string>{};
+}
+
+bool PresetManager::auto_follow_scene() const
+{
+	ensure_scene_bindings_loaded();
+	return auto_follow_scene_;
+}
+
+void PresetManager::set_auto_follow_scene(bool enabled)
+{
+	ensure_scene_bindings_loaded();
+	if (auto_follow_scene_ == enabled)
+		return;
+	auto_follow_scene_ = enabled;
+	save_scene_bindings();
+}
+
 } // namespace ovfx

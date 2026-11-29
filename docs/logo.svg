@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Pure crisp white full-bleed rounded squircle matching TubaoBridge sibling app icon -->
+  <rect x="0" y="0" width="256" height="256" rx="60" ry="60" fill="#FFFFFF"/>
+
+  <!-- Original cute plump mint-cyan bunny silhouette (#80DFE3) -->
+  <g fill="#80DFE3">
+    <!-- Left rounded ear -->
+    <path d="M 56 124
+             C 39 92, 34 58, 48 41
+             C 62 25, 93 30, 108 52
+             L 120 112 Z"/>
+    <!-- Right rounded ear (slightly taller) -->
+    <path d="M 103 55
+             C 109 28, 134 18, 156 26
+             C 177 34, 185 64, 187 116
+             L 116 120 Z"/>
+    <!-- Plump chubby cheeks & chin -->
+    <path d="M 55 117
+             C 42 142, 44 176, 62 197
+             C 80 218, 115 223, 147 217
+             C 179 211, 194 185, 192 152
+             C 191 128, 188 106, 183 92
+             C 155 86, 85 90, 55 117 Z"/>
+  </g>
+
+  <!-- Minimal vertical white ear divider slit -->
+  <line x1="111" y1="60" x2="119" y2="91" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round"/>
+
+  <!-- Cute twin vertical pill white eyes -->
+  <rect x="92" y="149" width="8.8" height="14.5" rx="4.4" fill="#FFFFFF"/>
+  <rect x="131" y="149" width="8.8" height="14.5" rx="4.4" fill="#FFFFFF"/>
+
+  <!-- Thick crisp white cutout halo carving clean negative space for the Coral-Pink FX wand -->
+  <g fill="#FFFFFF" stroke="#FFFFFF" stroke-linejoin="round" stroke-linecap="round">
+    <line x1="143" y1="213" x2="181" y2="175" stroke-width="35"/>
+    <path stroke-width="20" d="M 195 118
+             C 200 142, 206 148, 230 153
+             C 206 158, 200 164, 195 188
+             C 190 164, 184 158, 160 153
+             C 184 148, 190 142, 195 118 Z"/>
+    <path stroke-width="14" d="M 164 114
+             C 166 122, 169 125, 177 127
+             C 169 129, 166 132, 164 140
+             C 162 132, 159 129, 151 127
+             C 159 125, 162 122, 164 114 Z"/>
+  </g>
+
+  <!-- Crisp Coral-Pink (#F16097) Magic FX Star Wand badge -->
+  <g>
+    <!-- Rounded 45-degree wand handle -->
+    <line x1="143" y1="213" x2="181" y2="175" stroke="#F16097" stroke-width="20" stroke-linecap="round"/>
+    <!-- Signature tiny white pin-dot at wand tail -->
+    <circle cx="143" cy="213" r="3.5" fill="#FFFFFF"/>
+
+    <!-- Plump friendly rounded 4-point Cinema FX Star -->
+    <path fill="#F16097" stroke="#F16097" stroke-width="6.5" stroke-linejoin="round"
+          d="M 195 120
+             C 200 142, 206 148, 228 153
+             C 206 158, 200 164, 195 186
+             C 190 164, 184 158, 162 153
+             C 184 148, 190 142, 195 120 Z"/>
+    <!-- Crisp inner white highlight dot -->
+    <circle cx="195" cy="153" r="5.5" fill="#FFFFFF"/>
+
+    <!-- Cute secondary mini sparkle -->
+    <path fill="#F16097" stroke="#F16097" stroke-width="3" stroke-linejoin="round"
+          d="M 164 116
+             C 166 122, 169 125, 175 127
+             C 169 129, 166 132, 164 138
+             C 162 132, 159 129, 153 127
+             C 159 125, 162 122, 164 116 Z"/>
+  </g>
+</svg>

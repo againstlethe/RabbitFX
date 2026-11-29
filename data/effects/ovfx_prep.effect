@@ -1,0 +1,121 @@
+// RabbitFX - Layer Preparation, Parallax & Linear Color Conversion
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d layer_bg;
+uniform texture2d layer_char;
+uniform texture2d layer_fg;
+
+uniform float2 uv_offset;
+uniform float  uv_scale;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float3 srgb_to_linear(float3 c)
+{
+	float3 lo = c / 12.92;
+	float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+	return lerp(lo, hi, step(0.04045, c));
+}
+
+// Convert a premultiplied sRGB OBS layer texture into premultiplied Linear HDR
+// while optionally applying subtle multi-plane parallax breathing without edge clipping.
+float4 PSPrepLayer(VertData v_in) : TARGET
+{
+	float2 centered = (v_in.uv - 0.5) / max(uv_scale, 1.0) + 0.5 + uv_offset;
+	float2 uv = clamp(centered, 0.0, 1.0);
+
+	float4 s = image.Sample(linearClamp, uv);
+	float a = saturate(s.a);
+	float peak = max(max(s.r, s.g), s.b);
+	if (a <= 1e-5) {
+		// Rescue opaque XRGB/BGRX capture sources that write valid RGB with alpha == 0
+		if (peak > 1e-4) {
+			return float4(srgb_to_linear(saturate(s.rgb)), 1.0);
+		}
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float3 straight = saturate(s.rgb / a);
+	float3 lin = srgb_to_linear(straight);
+	return float4(lin * a, a);
+}
+
+// Composite linear premultiplied BG + Character + FG
+float4 PSCompositeLayers(VertData v_in) : TARGET
+{
+	float4 bg = layer_bg.Sample(linearClamp, v_in.uv);
+	float4 ch = layer_char.Sample(linearClamp, v_in.uv);
+	float4 fg = layer_fg.Sample(linearClamp, v_in.uv);
+
+	// Premultiplied Porter-Duff Over: dst_out = src + dst * (1 - src.a)
+	float4 res = ch + bg * (1.0 - saturate(ch.a));
+	res = fg + res * (1.0 - saturate(fg.a));
+	return float4(max(res.rgb, 0.0), saturate(res.a));
+}
+
+float4 rescue_opaque_srgb(float4 s)
+{
+	float a = saturate(s.a);
+	float peak = max(max(s.r, s.g), s.b);
+	if (a <= 1e-5 && peak > 1e-4) {
+		return float4(saturate(s.rgb), 1.0);
+	}
+	return float4(saturate(s.rgb), a);
+}
+
+// Composite straight/premultiplied sRGB layers unmodified (used for A/B Original reference)
+float4 PSCompositeOriginal(VertData v_in) : TARGET
+{
+	float4 bg = rescue_opaque_srgb(layer_bg.Sample(linearClamp, v_in.uv));
+	float4 ch = rescue_opaque_srgb(layer_char.Sample(linearClamp, v_in.uv));
+	float4 fg = rescue_opaque_srgb(layer_fg.Sample(linearClamp, v_in.uv));
+
+	float4 res = ch + bg * (1.0 - saturate(ch.a));
+	res = fg + res * (1.0 - saturate(fg.a));
+	return float4(saturate(res.rgb), saturate(res.a));
+}
+
+technique PrepLayer
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPrepLayer(v_in);
+	}
+}
+
+technique CompositeLayers
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCompositeLayers(v_in);
+	}
+}
+
+technique CompositeOriginal
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCompositeOriginal(v_in);
+	}
+}

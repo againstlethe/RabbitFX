@@ -1,0 +1,113 @@
+/*
+ * RabbitFX - Core OBS Video Filter & Live Instance Registry (Zero-Alloc Hot Path & True Passthrough)
+ * Copyright (C) 2026 RabbitFX Contributors (againstlethe)
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ */
+
+#pragma once
+
+#include "fx-params.hpp"
+#include "render-graph.hpp"
+#include "scene-splitter.hpp"
+
+#include <obs-module.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace ovfx {
+
+struct FilterInstanceInfo {
+	void *handle = nullptr;
+	std::string parent_name;
+	std::string filter_name;
+	bool is_scene_mode = false;
+	bool has_character_layer = false;
+	float last_frame_ms = 0.0f;
+	uint32_t width = 0;
+	uint32_t height = 0;
+};
+
+class AnimeFilter {
+public:
+	static void register_source();
+
+	// Thread-safe registry API for the synchronized Qt6 Workbench Dock
+	static std::vector<FilterInstanceInfo> list_instances();
+	static bool get_instance_params(void *handle, FxParams &out_params);
+	static bool get_instance_info(void *handle, FilterInstanceInfo &out_info);
+	static std::vector<SceneItemSummary> get_instance_scene_items(void *handle);
+	static bool apply_params_to_instance(void *handle, const FxParams &params, bool morph,
+					     bool persist_to_obs = true);
+
+	using AutoAdaptCallback = std::function<void(const FxParams &adapted, const std::string &summary)>;
+	static bool request_auto_adapt(void *handle, AutoAdaptCallback cb);
+
+	// Returns an addref'd parent scene source pointer (caller MUST obs_source_release if non-null)
+	static obs_source_t *get_instance_parent_ref(void *handle);
+
+	// Optional UI notification hook when instances are created/destroyed/updated from OBS Properties
+	using RegistryCallback = std::function<void()>;
+	static void set_registry_changed_callback(RegistryCallback cb);
+
+	// Internal OBS callbacks
+	explicit AnimeFilter(obs_data_t *settings, obs_source_t *context);
+	~AnimeFilter();
+
+	void update(obs_data_t *settings);
+	void video_tick(float seconds);
+	void video_render(gs_effect_t *effect);
+	obs_properties_t *get_properties();
+
+	obs_source_t *context() const { return context_; }
+
+private:
+	void sync_from_settings(obs_data_t *settings);
+	void refresh_render_caches_if_needed();
+
+	obs_source_t *context_ = nullptr;
+	SceneSplitter splitter_;
+	RenderGraph graph_;
+
+	mutable std::mutex params_mutex_;
+	FxParams current_params_;
+	FxParams morph_from_;
+	FxParams morph_target_;
+	float morph_progress_ = 1.0f;
+	float morph_duration_ = 0.0f;
+	uint64_t params_revision_ = 1;
+
+	// Render-thread snapshot & pre-parsed lookup caches (zero allocations during steady streaming!)
+	FxParams render_params_;
+	uint64_t render_revision_ = 0;
+	std::string cached_char_str_;
+	std::string cached_ui_str_;
+	std::string cached_blur_bypass_str_;
+	std::string cached_blur_str_;
+	FastStringSet cached_char_set_;
+	FastStringSet cached_ui_set_;
+	FastStringSet cached_blur_bypass_set_;
+	FastBlurMap cached_blur_map_;
+	bool cached_is_passthrough_ = false;
+
+	float elapsed_sec_ = 0.0f;
+	std::atomic<float> last_frame_ms_{0.0f};
+	std::atomic<bool> last_is_scene_mode_{false};
+	std::atomic<bool> last_has_character_{false};
+	std::atomic<uint32_t> last_width_{0};
+	std::atomic<uint32_t> last_height_{0};
+
+	std::atomic<bool> auto_adapt_pending_{false};
+	std::mutex auto_adapt_mutex_;
+	AutoAdaptCallback auto_adapt_cb_;
+};
+
+} // namespace ovfx

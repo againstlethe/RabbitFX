@@ -1,0 +1,262 @@
+// RabbitFX - Color Para (色パラ), God Rays (丁达尔光柱) & Front Bokeh Dust
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d char_tex;
+
+uniform float2 light_dir;          // Normalized direction TOWARD master light source
+uniform float  light_elevation;    // 0..1
+uniform float3 light_color;
+
+uniform float  para_warm_strength;
+uniform float3 para_warm_color;
+uniform float  para_cool_strength;
+uniform float3 para_cool_color;
+
+uniform float  god_rays_strength;
+uniform float  god_rays_spread;
+
+uniform float  dust_front_strength;
+uniform float  dust_time;
+uniform float  time_sec;
+uniform float  aspect_ratio;
+uniform float  has_char_layer;
+uniform float2 spot_center;
+
+// Module 8: Live Concert Stage Lighting Rig
+uniform float  stage_enabled;
+uniform float  stage_beam_strength;
+uniform float  stage_beam_count;
+uniform float  stage_beam_width;
+uniform float  stage_sweep_speed;
+uniform float  stage_spotlight;
+uniform float  stage_floor_glow;
+uniform float  stage_pulse;
+uniform float3 stage_color_a;
+uniform float3 stage_color_b;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float2 hash22(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+// Smooth foreground out-of-focus bokeh dust particles (floating in front of character)
+float eval_front_dust(float2 uv, float t)
+{
+	float2 asp = float2(aspect_ratio, 1.0);
+	float acc = 0.0;
+
+	// Large soft lens-bokeh motes
+	float2 g1 = uv * asp * 4.8 + float2(t * 0.16, -t * 0.22);
+	float2 id1 = floor(g1);
+	float2 f1 = frac(g1);
+	float2 r1 = hash22(id1 + 19.7);
+	float2 c1 = 0.25 + 0.5 * r1 + 0.15 * float2(sin(t * 0.65 + r1.x * 6.28), cos(t * 0.55 + r1.y * 6.28));
+	float d1 = length(f1 - c1);
+	float rad1 = 0.12 + 0.12 * r1.x;
+	// Soft bokeh disc with subtle luminous ring
+	float disc1 = smoothstep(rad1, rad1 * 0.22, d1);
+	float tw1 = 0.45 + 0.55 * sin(t * 1.15 + r1.y * 10.0);
+	acc += disc1 * tw1 * step(0.50, r1.y);
+
+	// Medium crisp-soft motes
+	float2 g2 = uv * asp * 8.5 + float2(-t * 0.12, -t * 0.17);
+	float2 id2 = floor(g2);
+	float2 f2 = frac(g2);
+	float2 r2 = hash22(id2 + 83.3);
+	float2 c2 = 0.2 + 0.6 * r2 + 0.12 * float2(cos(t * 0.85 + r2.y * 6.28), sin(t * 0.75 + r2.x * 6.28));
+	float d2 = length(f2 - c2);
+	float disc2 = smoothstep(0.10 + 0.06 * r2.y, 0.015, d2);
+	float tw2 = 0.5 + 0.5 * sin(t * 1.55 + r2.x * 8.0);
+	acc += disc2 * tw2 * 0.85 * step(0.55, r2.x);
+
+	return acc;
+}
+
+float4 PSAtmosphere(VertData v_in) : TARGET
+{
+	float4 src = image.Sample(linearClamp, v_in.uv);
+	float3 col = max(src.rgb, 0.0);
+
+	// Project pixel onto master light axis (-0.7 .. +0.7)
+	float2 p = v_in.uv - 0.5;
+	float proj = dot(p, light_dir);
+	float ch_a = has_char_layer > 0.5 ? saturate(char_tex.Sample(linearClamp, v_in.uv).a) : 0.0;
+
+	// 1. Warm Key Color Para (色パラ：主光侧暖光渐层 — gently protected over character face!)
+	if (para_warm_strength > 0.001) {
+		float reach = lerp(0.18, -0.40, saturate(light_elevation));
+		float mask = smoothstep(reach, 0.62, proj);
+		float3 gel = para_warm_color * mask * para_warm_strength * 0.82 * lerp(1.0, 0.24, ch_a);
+		col = col + gel / (1.0 + col * 1.10);
+	}
+
+	// 2. Cool Opposing Color Para (色パラ：背光侧冷影渐层)
+	if (para_cool_strength > 0.001) {
+		float mask_cool = smoothstep(-0.20, 0.60, -proj);
+		float3 mul_col = lerp(float3(1.0, 1.0, 1.0), para_cool_color * 0.72 + 0.10, saturate(mask_cool * para_cool_strength * 0.88));
+		col = col * mul_col + para_cool_color * (mask_cool * para_cool_strength * 0.10 * lerp(1.0, 0.25, ch_a));
+	}
+
+	// 3. Procedural Volumetric God Rays (チンダル現象 / 丁达尔光柱 — stays behind character!)
+	if (god_rays_strength > 0.001) {
+		float2 sun_pos = 0.5 + light_dir * 0.85;
+		float2 to_px = (v_in.uv - sun_pos) * float2(aspect_ratio, 1.0);
+		float dist = length(to_px);
+		float ang = atan2(to_px.y, to_px.x);
+
+		float rays = 0.0;
+		rays += 0.50 * (0.5 + 0.5 * sin(ang * 10.0 + dust_time * 0.22));
+		rays += 0.32 * (0.5 + 0.5 * sin(ang * 18.0 - dust_time * 0.17 + 1.4));
+		rays += 0.18 * (0.5 + 0.5 * sin(ang * 29.0 + dust_time * 0.11 + 2.9));
+		rays = pow(saturate(rays), lerp(2.8, 1.35, saturate(god_rays_spread)));
+
+		float dist_falloff = smoothstep(2.05, 0.08, dist);
+		float beam_cone = smoothstep(-0.35, 0.45, proj + 0.30);
+		float shaft = rays * dist_falloff * beam_cone;
+
+		float3 ray_col = lerp(light_color, para_warm_color, 0.35);
+		col += ray_col * shaft * god_rays_strength * 1.05 * lerp(1.0, 0.14, ch_a) / (1.0 + col * 0.90);
+	}
+
+	// 4. Front-Layer Soft Bokeh Dust Motes
+	if (dust_front_strength > 0.001) {
+		float d = eval_front_dust(v_in.uv, dust_time);
+		col += light_color * d * dust_front_strength * 1.15 * lerp(1.0, 0.38, ch_a);
+	}
+
+	// 5. Concert & Live Stage Lighting Rig (Volumetric Beams BEHIND Singer + Crisp Un-Washed Face!)
+	if (stage_enabled > 0.5) {
+		// 100% volumetric concert beams BEHIND character, only 5% delicate air sheen across foreground
+		// so white-haired / pale-skinned VTubers NEVER look foggy or overexposed!
+		float depth_wrap = lerp(1.0, 0.05, ch_a);
+		float t = time_sec;
+
+		// Rhythmic stage breathing pulse (0 = completely steady concert rig)
+		float beat_a = 1.0 + stage_pulse * (0.28 * sin(t * 6.28318 * 1.8) + 0.14 * sin(t * 6.28318 * 3.6));
+		float beat_b = 1.0 + stage_pulse * (0.28 * sin(t * 6.28318 * 1.8 + 3.14159) + 0.14 * sin(t * 6.28318 * 3.6));
+
+		// Subtle smoky concert haze texture so beams look volumetric like real haze-machine air
+		float haze_tex = 0.84 + 0.16 * sin(v_in.uv.x * 11.0 + t * 0.45) * cos(v_in.uv.y * 7.5 - t * 0.32);
+
+		// 5a. Top Lighting Truss Moving-Head Beams (2..8 fixtures alternating Dual Stage Colors A & B)
+		if (stage_beam_strength > 0.001) {
+			int n_beams = clamp(int(stage_beam_count + 0.5), 2, 8);
+			float half_angle = lerp(0.055, 0.28, saturate(stage_beam_width));
+			float3 beam_acc = float3(0.0, 0.0, 0.0);
+
+			for (int i = 0; i < 8; ++i) {
+				if (i >= n_beams)
+					break;
+				float fi = float(i);
+				float u_src = (fi + 0.5) / float(n_beams);
+				// Spread slightly wider across top rig (-0.04 above top edge)
+				float2 origin = float2(lerp(0.08, 0.92, u_src), -0.04);
+
+				// Natural alternating concert sweep angles converging gently inward
+				float base_ang = lerp(0.32, -0.32, u_src);
+				float phase = fi * 1.37 + ((i % 2 == 0) ? 0.0 : 2.15);
+				float sway = sin(t * (0.65 + stage_sweep_speed * 1.35) + phase) * (0.22 + 0.26 * saturate(stage_sweep_speed));
+				float beam_ang = base_ang + sway;
+				float2 axis = float2(sin(beam_ang), cos(beam_ang));
+
+				float2 rel = (v_in.uv - origin) * float2(aspect_ratio, 1.0);
+				float along = dot(rel, axis);
+				if (along > 0.0) {
+					float perp = abs(dot(rel, float2(axis.y, -axis.x)));
+					// Realistic expanding volumetric light cone with early outer-cone cull
+					float cone_r = 0.018 + along * half_angle;
+					float b_val = 0.0;
+					if (perp < cone_r * 2.4) {
+						float u = perp / max(cone_r, 1e-4);
+						float u2 = u * u;
+						float radial = exp(-u2 * sqrt(sqrt(max(u, 1e-4))) * 2.4);
+						float uc = u * 2.77778;
+						float core = exp(-uc * uc * 3.0);
+						float dist_fade = smoothstep(1.65, 0.04, along) / (0.42 + along * 0.85);
+						b_val = (radial * 0.65 + core * 0.45) * dist_fade * haze_tex;
+					}
+					float d2 = dot(rel, rel);
+					if (d2 < 0.12) {
+						b_val += exp(-d2 * 55.0) * 0.55;
+					}
+					if (b_val > 1e-4) {
+						bool is_a = (i % 2 == 0);
+						float3 bcol = is_a ? stage_color_a * beat_a : stage_color_b * beat_b;
+						beam_acc += bcol * b_val;
+					}
+				}
+			}
+
+			// Normalize gently as fixture count grows so 8 beams stay crisp and never wash out to white
+			float norm_cnt = 1.0 / sqrt(max(float(n_beams) * 0.45, 1.0));
+			float3 stage_beams = beam_acc * norm_cnt * stage_beam_strength * 0.72 * depth_wrap;
+			col += stage_beams / (1.0 + col * 0.35);
+		}
+
+		// 5b. Theatrical Center Follow-Spot (主角追光灯 — descends from ceiling onto spot_center!)
+		if (stage_spotlight > 0.001) {
+			float2 top_orig = float2(lerp(0.5, spot_center.x, 0.45), -0.10);
+			float2 to_target = (spot_center - top_orig) * float2(aspect_ratio, 1.0);
+			float2 s_axis = normalize(to_target);
+			float2 s_rel = (v_in.uv - top_orig) * float2(aspect_ratio, 1.0);
+			float s_along = dot(s_rel, s_axis);
+			if (s_along > 0.0) {
+				float s_perp = abs(dot(s_rel, float2(s_axis.y, -s_axis.x)));
+				float s_cone = 0.04 + s_along * 0.30;
+				if (s_perp < s_cone * 2.5) {
+					float su = s_perp / max(s_cone, 1e-4);
+					float cone_fall = exp(-pow(su, 2.4) * 2.2);
+					float long_fade = smoothstep(1.55, 0.05, s_along);
+					float3 spot_col = lerp(float3(1.0, 0.96, 0.90), lerp(stage_color_a, stage_color_b, 0.5), 0.28);
+					float shaft = cone_fall * long_fade * haze_tex * stage_spotlight;
+					col += spot_col * shaft * lerp(0.50, 0.04, ch_a) / (1.0 + col * 1.10);
+				}
+			}
+		}
+
+		// 5c. Bottom Stage Footlight & Rolling Dry-Ice Smoke Uplight (地灯与干冰烟雾)
+		if (stage_floor_glow > 0.001) {
+			float y_bot = saturate(1.0 - v_in.uv.y);
+			float smoke_wave = 0.72 + 0.28 * sin(v_in.uv.x * 7.5 + t * 0.85) * cos(v_in.uv.x * 13.0 - t * 0.55);
+			float fog_h = exp(-pow(y_bot / (0.26 + 0.09 * smoke_wave), 1.75)) * smoke_wave;
+			float3 floor_col = lerp(stage_color_a * beat_a, stage_color_b * beat_b, smoothstep(0.15, 0.85, v_in.uv.x));
+			// Glows richly across stage floor behind singer with subtle 12% lower mist wrap
+			float floor_wrap = lerp(1.0, 0.12, ch_a);
+			col += floor_col * fog_h * stage_floor_glow * 0.58 * floor_wrap / (1.0 + col * 1.10);
+		}
+	}
+
+	return float4(max(col, 0.0), src.a);
+}
+
+technique Atmosphere
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSAtmosphere(v_in);
+	}
+}

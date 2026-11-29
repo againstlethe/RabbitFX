@@ -1,0 +1,822 @@
+// RabbitFX v0.9 - Mega-Fusion Final Uber Pass (Glow + Halation + Diffusion + Atmosphere + Stage Rig + Optics + Grade + LUT + UI)
+// Replaces 3 separate full-resolution 16F passes (CombineGlow + Atmosphere + LensAndGrade) with 1 single pass on normal presets!
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;           // Linear HDR merged_lin (or pre_warp for UV-warped special FX)
+uniform texture2d char_tex;        // Raw sRGB character bucket (for alpha mask only)
+uniform texture2d bloom_tight_tex;
+uniform texture2d bloom_mid_tex;
+uniform texture2d bloom_wide_tex;
+uniform texture2d diffusion_tex;
+uniform texture2d orig_srgb;       // Optional untouched sRGB composite (only when need_orig > 0.5)
+uniform texture2d bg_bypass_srgb;  // Optional FX-exempt layers located BELOW character
+uniform texture2d ui_srgb;         // Optional FX-exempt layers located ABOVE character (UI/HUD)
+uniform texture2d lut_tex;         // Optional 2D strip 3D LUT texture
+
+uniform float2 texel_size;
+uniform float  aspect_ratio;
+uniform float  time_sec;
+uniform float2 uv_off_char;
+uniform float  uv_scale;
+
+// Glow / Diffusion / Halation controls
+uniform float  need_glow;
+uniform float  has_char_layer;
+uniform float  bloom_strength;
+uniform float  bloom_wide_veil;
+uniform float  bloom_tint_strength;
+uniform float3 bloom_tint_color;
+uniform float  diffusion_strength;
+uniform float  diffusion_softlight;
+uniform float  face_guard_strength;
+uniform float  halation_strength;
+uniform float3 halation_color;
+
+// Atmosphere & Stage Rig controls
+uniform float  need_atmos;
+uniform float2 light_dir;
+uniform float  light_elevation;
+uniform float3 light_color;
+uniform float  para_warm_strength;
+uniform float3 para_warm_color;
+uniform float  para_cool_strength;
+uniform float3 para_cool_color;
+uniform float  god_rays_strength;
+uniform float  god_rays_spread;
+uniform float  dust_front_strength;
+uniform float  dust_time;
+uniform float2 spot_center;
+
+uniform float  stage_enabled;
+uniform float  stage_beam_strength;
+uniform float  stage_beam_count;
+uniform float  stage_beam_width;
+uniform float  stage_sweep_speed;
+uniform float  stage_spotlight;
+uniform float  stage_floor_glow;
+uniform float  stage_pulse;
+uniform float3 stage_color_a;
+uniform float3 stage_color_b;
+
+// Module 9: Theatrical Circular Followspot Air Cone Haze
+uniform float  followspot_haze;
+uniform float2 followspot_pos;
+uniform float  followspot_rad;
+uniform float  followspot_asp;
+uniform float3 followspot_col;
+
+// Lens Optics
+uniform float  ca_strength;
+uniform float  ca_center_guard;
+uniform float  vignette_strength;
+uniform float  vignette_softness;
+uniform float3 vignette_color;
+uniform float  grain_strength;
+uniform float  grain_size;
+
+// Cinema Color Engineering
+uniform float  exposure_ev;
+uniform float  contrast;
+uniform float  toe_crush;
+uniform float  saturation;
+uniform float  temperature;
+uniform float  tint;
+uniform float  filmic_rolloff;
+uniform float3 shadow_color;
+uniform float  shadow_depth_tint;
+uniform float  highlight_tint_strength;
+uniform float3 highlight_tint_color;
+uniform float3 lift_rgb;
+uniform float3 gamma_rgb;
+uniform float3 gain_rgb;
+
+// 3D LUT
+uniform float  lut_strength;
+uniform float  lut_size;
+
+// Output controls
+uniform float  master_strength;
+uniform float  need_orig;
+uniform float  has_bg_bypass;
+uniform float  has_ui_layer;
+uniform float  ab_enabled;
+uniform float  ab_split_pos;
+
+// Module 7: Creative Special FX
+uniform float  fx_enabled;
+uniform float  fx_fisheye;
+uniform float  fx_crt_curvature;
+uniform float  fx_scanlines;
+uniform float  fx_glitch;
+uniform float  fx_signal_wave;
+uniform float  fx_flicker;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float3 linear_to_srgb(float3 c)
+{
+	c = max(c, 0.0);
+	float3 lo = c * 12.92;
+	float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+	return lerp(lo, hi, step(0.0031308, c));
+}
+
+float luma_lin(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float2 hash22(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float hash11(float p)
+{
+	p = frac(p * 0.1031);
+	p *= p + 33.33;
+	p *= p + p;
+	return frac(p);
+}
+
+float hash21(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+float sample_char_alpha(float2 uv)
+{
+	if (has_char_layer <= 0.5) {
+		return 0.0;
+	}
+	float s = max(uv_scale, 0.5);
+	float2 uv_ch = clamp((uv - 0.5) / s + 0.5 + uv_off_char, 0.0, 1.0);
+	float4 c = char_tex.Sample(linearClamp, uv_ch);
+	float a = saturate(c.a);
+	if (a <= 1e-5 && max(max(c.r, c.g), c.b) > 1e-4) {
+		return 1.0;
+	}
+	return a;
+}
+
+float3 blend_soft_light(float3 base, float3 blend)
+{
+	float3 b = saturate(base);
+	float3 s = saturate(blend);
+	return (1.0 - 2.0 * s) * b * b + 2.0 * s * b;
+}
+
+float eval_front_dust(float2 uv, float t)
+{
+	float2 asp = float2(aspect_ratio, 1.0);
+	float acc = 0.0;
+
+	float2 g1 = uv * asp * 4.8 + float2(t * 0.16, -t * 0.22);
+	float2 id1 = floor(g1);
+	float2 f1 = frac(g1);
+	float2 r1 = hash22(id1 + 19.7);
+	float2 c1 = 0.25 + 0.5 * r1 + 0.15 * float2(sin(t * 0.65 + r1.x * 6.28), cos(t * 0.55 + r1.y * 6.28));
+	float d1 = length(f1 - c1);
+	float rad1 = 0.12 + 0.12 * r1.x;
+	float disc1 = smoothstep(rad1, rad1 * 0.22, d1);
+	float tw1 = 0.45 + 0.55 * sin(t * 1.15 + r1.y * 10.0);
+	acc += disc1 * tw1 * step(0.50, r1.y);
+
+	float2 g2 = uv * asp * 8.5 + float2(-t * 0.12, -t * 0.17);
+	float2 id2 = floor(g2);
+	float2 f2 = frac(g2);
+	float2 r2 = hash22(id2 + 83.3);
+	float2 c2 = 0.2 + 0.6 * r2 + 0.12 * float2(cos(t * 0.85 + r2.y * 6.28), sin(t * 0.75 + r2.x * 6.28));
+	float d2 = length(f2 - c2);
+	float disc2 = smoothstep(0.10 + 0.06 * r2.y, 0.015, d2);
+	float tw2 = 0.5 + 0.5 * sin(t * 1.55 + r2.x * 8.0);
+	acc += disc2 * tw2 * 0.85 * step(0.55, r2.x);
+
+	return acc;
+}
+
+// Shared inline Glow + Halation + Diffusion + Atmosphere + Live Concert Stage Rig
+float3 apply_glow_and_atmosphere(float3 col, float2 uv)
+{
+	if (need_glow <= 0.5 && need_atmos <= 0.5) {
+		return col;
+	}
+
+	float ch_a = sample_char_alpha(uv);
+
+	// --- Glow / Halation / Diffusion ---
+	if (need_glow > 0.5) {
+		float src_lum = luma_lin(col);
+		float char_bloom_guard = lerp(1.0, lerp(0.55, 0.22, saturate(face_guard_strength)), ch_a);
+
+		if (bloom_strength > 0.001 || halation_strength > 0.001) {
+			float3 mid  = max(bloom_mid_tex.Sample(linearClamp, uv).rgb, 0.0);
+			float3 wide = max(bloom_wide_tex.Sample(linearClamp, uv).rgb, 0.0);
+
+			if (bloom_strength > 0.001) {
+				float3 tight = max(bloom_tight_tex.Sample(linearClamp, uv).rgb, 0.0);
+				float3 tint_norm = max(bloom_tint_color, 0.02);
+				float tint_peak = max(max(tint_norm.r, tint_norm.g), tint_norm.b);
+				float3 tint_col = tint_norm / max(tint_peak, 0.05);
+				float3 tinted_mid  = lerp(mid,  mid  * (tint_col * 1.85), bloom_tint_strength);
+				float3 tinted_wide = lerp(wide, wide * (tint_col * 1.65), bloom_tint_strength * 0.85);
+				float3 glare = (tight * 0.42 + tinted_mid * 0.68 + tinted_wide * (0.58 * bloom_wide_veil))
+				             * bloom_strength * char_bloom_guard;
+				col += glare / (1.0 + col * 1.15);
+			}
+
+			if (halation_strength > 0.001) {
+				float hal_energy = luma_lin(mid) * 0.68 + luma_lin(wide) * 0.52;
+				float edge_accept = saturate(1.10 - src_lum * 0.78);
+				col += halation_color * hal_energy * edge_accept * halation_strength * 1.45 * lerp(1.0, 0.42, ch_a);
+			}
+		}
+
+		if (diffusion_strength > 0.001 || diffusion_softlight > 0.001) {
+			float3 diff = max(diffusion_tex.Sample(linearClamp, uv).rgb, 0.0);
+			float diff_lum = luma_lin(diff);
+
+			float2 center_d = (uv - float2(0.5, 0.44)) * float2(1.35, 1.0);
+			float radial = saturate(length(center_d) * 2.1);
+			float guard = lerp(1.0, 0.14 + 0.86 * smoothstep(0.16, 0.84, radial), face_guard_strength);
+			guard *= lerp(1.0, lerp(0.65, 0.25, saturate(face_guard_strength)), ch_a);
+
+			if (diffusion_strength > 0.001) {
+				float bright_drive = smoothstep(0.18, 0.70, diff_lum);
+				float3 lighter = max(col, diff * (1.04 + bright_drive * 0.18));
+				float3 screen_v = 1.0 - (1.0 - saturate(col)) * (1.0 - saturate(diff * 0.72));
+				float3 air_veil = lerp(lighter, screen_v, 0.45);
+				col = lerp(col, max(col, air_veil), saturate(diffusion_strength * (0.25 + 0.75 * bright_drive) * 0.78 * guard));
+			}
+
+			if (diffusion_softlight > 0.001) {
+				float3 sl = blend_soft_light(col, diff);
+				float3 hdr_excess = max(col - 1.0, 0.0);
+				col = lerp(col, sl + hdr_excess, saturate(diffusion_softlight * 0.88 * guard));
+			}
+		}
+	}
+
+	// --- Color Para / God Rays / Front Dust / Concert Stage Lighting ---
+	if (need_atmos > 0.5) {
+		float2 p = uv - 0.5;
+		float proj = dot(p, light_dir);
+
+		if (para_warm_strength > 0.001) {
+			float reach = lerp(0.18, -0.40, saturate(light_elevation));
+			float mask = smoothstep(reach, 0.62, proj);
+			float3 gel = para_warm_color * mask * para_warm_strength * 0.82 * lerp(1.0, 0.24, ch_a);
+			col = col + gel / (1.0 + col * 1.10);
+		}
+
+		if (para_cool_strength > 0.001) {
+			float mask_cool = smoothstep(-0.20, 0.60, -proj);
+			float3 mul_col = lerp(float3(1.0, 1.0, 1.0), para_cool_color * 0.72 + 0.10,
+			                      saturate(mask_cool * para_cool_strength * 0.88));
+			col = col * mul_col + para_cool_color * (mask_cool * para_cool_strength * 0.10 * lerp(1.0, 0.25, ch_a));
+		}
+
+		if (god_rays_strength > 0.001) {
+			float2 sun_pos = 0.5 + light_dir * 0.85;
+			float2 to_px = (uv - sun_pos) * float2(aspect_ratio, 1.0);
+			float dist = length(to_px);
+			float ang = atan2(to_px.y, to_px.x);
+
+			float rays = 0.50 * (0.5 + 0.5 * sin(ang * 10.0 + dust_time * 0.22))
+			           + 0.32 * (0.5 + 0.5 * sin(ang * 18.0 - dust_time * 0.17 + 1.4))
+			           + 0.18 * (0.5 + 0.5 * sin(ang * 29.0 + dust_time * 0.11 + 2.9));
+			rays = pow(saturate(rays), lerp(2.8, 1.35, saturate(god_rays_spread)));
+
+			float shaft = rays * smoothstep(2.05, 0.08, dist) * smoothstep(-0.35, 0.45, proj + 0.30);
+			float3 ray_col = lerp(light_color, para_warm_color, 0.35);
+			col += ray_col * shaft * god_rays_strength * 1.05 * lerp(1.0, 0.14, ch_a) / (1.0 + col * 0.90);
+		}
+
+		if (dust_front_strength > 0.001) {
+			float d = eval_front_dust(uv, dust_time);
+			col += light_color * d * dust_front_strength * 1.15 * lerp(1.0, 0.38, ch_a);
+		}
+
+		if (stage_enabled > 0.5) {
+			float depth_wrap = lerp(1.0, 0.05, ch_a);
+			float t = time_sec;
+			float beat_a = 1.0 + stage_pulse * (0.28 * sin(t * 6.28318 * 1.8) + 0.14 * sin(t * 6.28318 * 3.6));
+			float beat_b = 1.0 + stage_pulse * (0.28 * sin(t * 6.28318 * 1.8 + 3.14159) + 0.14 * sin(t * 6.28318 * 3.6));
+			float haze_tex = 0.84 + 0.16 * sin(uv.x * 11.0 + t * 0.45) * cos(uv.y * 7.5 - t * 0.32);
+
+			if (stage_beam_strength > 0.001) {
+				int n_beams = clamp(int(stage_beam_count + 0.5), 2, 8);
+				float half_angle = lerp(0.055, 0.28, saturate(stage_beam_width));
+				float3 beam_acc = float3(0.0, 0.0, 0.0);
+
+				for (int i = 0; i < 8; ++i) {
+					if (i >= n_beams)
+						break;
+					float fi = float(i);
+					float u_src = (fi + 0.5) / float(n_beams);
+					float2 origin = float2(lerp(0.08, 0.92, u_src), -0.04);
+
+					float base_ang = lerp(0.32, -0.32, u_src);
+					float phase = fi * 1.37 + ((i % 2 == 0) ? 0.0 : 2.15);
+					float sway = sin(t * (0.65 + stage_sweep_speed * 1.35) + phase) * (0.22 + 0.26 * saturate(stage_sweep_speed));
+					float beam_ang = base_ang + sway;
+					float2 axis = float2(sin(beam_ang), cos(beam_ang));
+
+					float2 rel = (uv - origin) * float2(aspect_ratio, 1.0);
+					float along = dot(rel, axis);
+					if (along > 0.0) {
+						float perp = abs(dot(rel, float2(axis.y, -axis.x)));
+						float cone_r = 0.018 + along * half_angle;
+						float b_val = 0.0;
+						if (perp < cone_r * 2.4) {
+							float u = perp / max(cone_r, 1e-4);
+							float u2 = u * u;
+							float radial = exp(-u2 * sqrt(sqrt(max(u, 1e-4))) * 2.4);
+							float uc = u * 2.77778;
+							float core = exp(-uc * uc * 3.0);
+							float dist_fade = smoothstep(1.65, 0.04, along) / (0.42 + along * 0.85);
+							b_val = (radial * 0.65 + core * 0.45) * dist_fade * haze_tex;
+						}
+						float d2 = dot(rel, rel);
+						if (d2 < 0.12) {
+							b_val += exp(-d2 * 55.0) * 0.55;
+						}
+						if (b_val > 1e-4) {
+							bool is_a = (i % 2 == 0);
+							float3 bcol = is_a ? stage_color_a * beat_a : stage_color_b * beat_b;
+							beam_acc += bcol * b_val;
+						}
+					}
+				}
+
+				float norm_cnt = 1.0 / sqrt(max(float(n_beams) * 0.45, 1.0));
+				float3 stage_beams = beam_acc * norm_cnt * stage_beam_strength * 0.72 * depth_wrap;
+				col += stage_beams / (1.0 + col * 0.35);
+			}
+
+			if (stage_spotlight > 0.001) {
+				float2 top_orig = float2(lerp(0.5, spot_center.x, 0.45), -0.10);
+				float2 s_axis = normalize((spot_center - top_orig) * float2(aspect_ratio, 1.0));
+				float2 s_rel = (uv - top_orig) * float2(aspect_ratio, 1.0);
+				float s_along = dot(s_rel, s_axis);
+				if (s_along > 0.0) {
+					float s_perp = abs(dot(s_rel, float2(s_axis.y, -s_axis.x)));
+					float s_cone = 0.04 + s_along * 0.30;
+					if (s_perp < s_cone * 2.5) {
+						float su = s_perp / max(s_cone, 1e-4);
+						float cone_fall = exp(-pow(su, 2.4) * 2.2);
+						float long_fade = smoothstep(1.55, 0.05, s_along);
+						float3 spot_col = lerp(float3(1.0, 0.96, 0.90), lerp(stage_color_a, stage_color_b, 0.5), 0.28);
+						float shaft = cone_fall * long_fade * haze_tex * stage_spotlight;
+						col += spot_col * shaft * lerp(0.50, 0.04, ch_a) / (1.0 + col * 1.10);
+					}
+				}
+			}
+
+			if (stage_floor_glow > 0.001) {
+				float y_bot = saturate(1.0 - uv.y);
+				float smoke_wave = 0.72 + 0.28 * sin(uv.x * 7.5 + t * 0.85) * cos(uv.x * 13.0 - t * 0.55);
+				float fog_h = exp(-pow(y_bot / (0.26 + 0.09 * smoke_wave), 1.75)) * smoke_wave;
+				float3 floor_col = lerp(stage_color_a * beat_a, stage_color_b * beat_b, smoothstep(0.15, 0.85, uv.x));
+				col += floor_col * fog_h * stage_floor_glow * 0.58 * lerp(1.0, 0.12, ch_a) / (1.0 + col * 1.10);
+			}
+		}
+
+		// Subtle Theatrical Circular Followspot Overhead Air Cone Haze
+		if (followspot_haze > 0.001) {
+			float2 orig = float2(lerp(0.5, followspot_pos.x, 0.55), -0.22);
+			float2 to_c = (followspot_pos - orig) * float2(aspect_ratio, 1.0);
+			float c_len = max(length(to_c), 0.15);
+			float2 axis = to_c / c_len;
+			float2 rel = (uv - orig) * float2(aspect_ratio, 1.0);
+			float along = dot(rel, axis);
+			if (along > 0.0) {
+				float perp = abs(dot(rel, float2(axis.y, -axis.x)));
+				float target_w = max(followspot_rad * max(followspot_asp, 0.45), 0.10);
+				float cone_r = lerp(target_w * 0.24, target_w * 1.06, saturate(along / c_len));
+				if (perp < cone_r * 1.95) {
+					float u = perp / max(cone_r, 1e-4);
+					float radial = smoothstep(1.55, 0.22, u);
+					float v_fade = smoothstep(c_len * 1.75, c_len * 0.10, along) * smoothstep(0.0, 0.18, along);
+					float haze_w = 0.88 + 0.12 * sin(uv.x * 8.0 + time_sec * 0.35) * cos(uv.y * 6.0 - time_sec * 0.25);
+					float shaft = radial * radial * v_fade * haze_w * followspot_haze;
+					col += followspot_col * shaft * lerp(0.24, 0.035, ch_a) / (1.0 + col * 1.35);
+				}
+			}
+		}
+	}
+
+	return max(col, 0.0);
+}
+
+float3 cinema_anime_tonemap(float3 x)
+{
+	x = max(x, 0.0);
+	float3 m;
+	m.r = dot(x, float3(0.86, 0.10, 0.04));
+	m.g = dot(x, float3(0.06, 0.88, 0.06));
+	m.b = dot(x, float3(0.04, 0.08, 0.88));
+	float3 blended = lerp(x, m, 0.45);
+
+	float3 num = blended * (2.25 * blended + 0.12);
+	float3 den = blended * (2.15 * blended + 0.68) + 0.06;
+	float3 mapped = saturate(num / max(den, 1e-4));
+
+	float lum = luma_lin(x);
+	float hi_blend = smoothstep(0.18, 1.15, lum);
+	return lerp(saturate(x * 0.96), mapped, 0.42 + 0.58 * hi_blend);
+}
+
+float3 sample_lut_strip(float3 rgb_srgb)
+{
+	float n = max(lut_size, 2.0);
+	float3 c = saturate(rgb_srgb);
+
+	float b_scaled = c.b * (n - 1.0);
+	float b0 = floor(b_scaled);
+	float b1 = min(b0 + 1.0, n - 1.0);
+	float bf = b_scaled - b0;
+
+	float u_cell = (c.r * (n - 1.0) + 0.5) / n;
+	float u0 = (b0 + u_cell) / n;
+	float u1 = (b1 + u_cell) / n;
+	float v  = (c.g * (n - 1.0) + 0.5) / n;
+
+	float3 s0 = lut_tex.Sample(linearClamp, float2(u0, v)).rgb;
+	float3 s1 = lut_tex.Sample(linearClamp, float2(u1, v)).rgb;
+	return lerp(s0, s1, bf);
+}
+
+float film_grain_noise(float2 uv, float t, float scale)
+{
+	float2 px = floor(uv / max(texel_size * max(scale, 0.5), 1e-6));
+	float frame_jitter = frac(t * 23.976);
+	float n1 = frac(52.9829189 * frac(dot(px + frame_jitter * 137.0, float2(0.06711056, 0.00583715))));
+	float n2 = frac(52.9829189 * frac(dot(px + 19.3 + frame_jitter * 211.0, float2(0.06711056, 0.00583715))));
+	return (n1 + n2) - 1.0;
+}
+
+float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, float2 uv, float2 uv_clamped,
+                               float bezel_mask, float oob_fade, float glitch_flash, float signal_snow)
+{
+	// Cinema Exposure, White Balance & 3-Way Wheels
+	if (abs(exposure_ev) > 0.001) {
+		col *= exp2(exposure_ev);
+	}
+	if (abs(temperature) > 0.001 || abs(tint) > 0.001) {
+		float3 wb = float3(
+			1.0 + temperature * 0.38 + tint * 0.12,
+			1.0 - tint * 0.16,
+			1.0 - temperature * 0.38 + tint * 0.12
+		);
+		col *= max(wb, 0.18);
+	}
+
+	col = max(col * max(gain_rgb, 0.05) + lift_rgb * 0.22, 0.0);
+	if (abs(gamma_rgb.r) + abs(gamma_rgb.g) + abs(gamma_rgb.b) > 0.001) {
+		float3 gamma_pow = exp2(-gamma_rgb * 1.15);
+		col = pow(max(col, 1e-6), gamma_pow);
+	}
+
+	if (toe_crush > 0.001) {
+		float lum0 = luma_lin(col);
+		float toe_mask = pow(saturate(1.0 - lum0 * 2.0), 1.6);
+		float toe_scale = lerp(1.0, pow(saturate(lum0 * 2.5), 1.15 * toe_crush), toe_mask * saturate(toe_crush));
+		col *= max(toe_scale, 0.04);
+	}
+
+	if (abs(contrast - 1.0) > 0.001) {
+		col = max(0.18 * pow(max(col / 0.18, 1e-5), contrast), 0.0);
+	}
+
+	if (shadow_depth_tint > 0.001 || highlight_tint_strength > 0.001) {
+		float lum_st = luma_lin(col);
+		if (shadow_depth_tint > 0.001) {
+			float sh_w = pow(saturate(1.0 - lum_st * 2.1), 1.7);
+			float3 sh_norm = max(shadow_color, 0.02);
+			float sh_peak = max(max(sh_norm.r, sh_norm.g), sh_norm.b);
+			float3 sh_bias = lerp(float3(1.0, 1.0, 1.0), (sh_norm / max(sh_peak, 0.05)) * 1.08, saturate(shadow_depth_tint * 0.78));
+			col = lerp(col, col * sh_bias + shadow_color * 0.06, sh_w * saturate(shadow_depth_tint * 0.85));
+		}
+		if (highlight_tint_strength > 0.001) {
+			float hi_w = smoothstep(0.18, 0.85, lum_st);
+			float3 hi_norm = max(highlight_tint_color, 0.02);
+			float hi_peak = max(max(hi_norm.r, hi_norm.g), hi_norm.b);
+			float3 hi_bias = lerp(float3(1.0, 1.0, 1.0), (hi_norm / max(hi_peak, 0.05)) * 1.25, saturate(highlight_tint_strength));
+			col = lerp(col, col * hi_bias + highlight_tint_color * 0.08, hi_w * saturate(highlight_tint_strength));
+		}
+	}
+
+	if (abs(saturation - 1.0) > 0.001) {
+		float lum_sat = luma_lin(col);
+		float sat_eff = lerp(saturation, 1.0 + (saturation - 1.0) * 0.45, smoothstep(0.65, 1.8, lum_sat));
+		col = max(lerp(float3(lum_sat, lum_sat, lum_sat), col, sat_eff), 0.0);
+	}
+
+	if (filmic_rolloff > 0.001) {
+		float3 mapped = cinema_anime_tonemap(col);
+		col = lerp(saturate(col), mapped, filmic_rolloff);
+	} else {
+		col = saturate(col);
+	}
+
+	if (vignette_strength > 0.001) {
+		float2 vd = (uv - 0.5) * float2(1.0, 1.0 / max(aspect_ratio * 0.5625, 0.5));
+		float r2 = dot(vd, vd) * lerp(3.2, 1.15, saturate(vignette_softness));
+		float cos_v = 1.0 / sqrt(1.0 + r2);
+		float falloff = (cos_v * cos_v) * (cos_v * cos_v);
+		float vig = lerp(1.0, falloff, saturate(vignette_strength * 1.25));
+		col = lerp(vignette_color * (0.18 + 0.82 * luma_lin(col)), col, vig);
+	}
+
+	float3 out_srgb = linear_to_srgb(col);
+
+	if (lut_strength > 0.001 && lut_size >= 2.0) {
+		float3 graded_lut = sample_lut_strip(out_srgb);
+		out_srgb = lerp(out_srgb, graded_lut, saturate(lut_strength));
+	}
+
+	if (grain_strength > 0.0005) {
+		float g = film_grain_noise(uv_clamped, time_sec, grain_size);
+		float s_lum = dot(out_srgb, float3(0.299, 0.587, 0.114));
+		float weight = 0.40 + 0.60 * (1.0 - smoothstep(0.60, 0.98, s_lum));
+		out_srgb = saturate(out_srgb + g * grain_strength * weight * 0.95);
+	}
+
+	if (fx_enabled > 0.5) {
+		if (fx_scanlines > 0.001) {
+			float py = uv_clamped.y / max(texel_size.y, 1e-5);
+			float px = uv_clamped.x / max(texel_size.x, 1e-5);
+			float scan = 0.5 + 0.5 * sin(py * 2.0943951);
+			float scan_mul = lerp(1.0, 0.52 + 0.56 * scan, saturate(fx_scanlines));
+			float triad = fmod(floor(px), 3.0);
+			float3 phosphor = float3(
+				triad < 0.5 ? 1.12 : 0.92,
+				(triad >= 0.5 && triad < 1.5) ? 1.12 : 0.92,
+				triad >= 1.5 ? 1.12 : 0.92
+			);
+			out_srgb *= scan_mul * lerp(float3(1.0, 1.0, 1.0), phosphor, saturate(fx_scanlines * 0.55));
+			float hum = exp(-pow(frac(uv_clamped.y - time_sec * 0.14) - 0.5, 2.0) * 28.0);
+			out_srgb *= 1.0 + hum * fx_scanlines * 0.14;
+		}
+		if (signal_snow > 0.001) {
+			out_srgb = saturate(out_srgb + float3(0.85, 0.92, 1.0) * signal_snow * 0.65);
+		}
+		if (glitch_flash > 0.001) {
+			float3 neon_flash = (hash11(floor(uv_clamped.y * 60.0) + floor(time_sec * 20.0)) > 0.5)
+				? float3(0.15, 0.95, 1.0)
+				: float3(1.0, 0.18, 0.62);
+			out_srgb = saturate(out_srgb + neon_flash * glitch_flash * 0.42);
+		}
+		if (fx_flicker > 0.001) {
+			float flk = 1.0 + (sin(time_sec * 47.0) * 0.045 + sin(time_sec * 19.3) * 0.035) * fx_flicker;
+			float sweep = exp(-pow(frac(uv_clamped.y - time_sec * 0.42) - 0.5, 2.0) * 65.0);
+			out_srgb = saturate(out_srgb * flk + float3(0.28, 0.78, 1.0) * sweep * fx_flicker * 0.24);
+		}
+		if (fx_crt_curvature > 0.001) {
+			float2 gl = uv_clamped - float2(0.22, 0.16);
+			float sheen = exp(-dot(gl, gl) * 7.5) * fx_crt_curvature * 0.075;
+			out_srgb = saturate(out_srgb + sheen);
+		}
+		out_srgb *= bezel_mask * oob_fade;
+	}
+
+	float3 final_rgb = out_srgb;
+	float final_a = alpha_out;
+	if (need_orig > 0.5) {
+		float4 orig = orig_srgb.Sample(linearClamp, uv_orig);
+		float orig_a = saturate(orig.a);
+		float3 orig_straight = orig_a > 1e-4 ? saturate(orig.rgb / orig_a) : float3(0.0, 0.0, 0.0);
+		final_rgb = lerp(orig_straight, out_srgb, saturate(master_strength));
+		final_a = lerp(orig_a, alpha_out, saturate(master_strength));
+
+		if (ab_enabled > 0.5) {
+			float line_half = max(texel_size.x * 1.5, 0.0008);
+			if (uv_orig.x < ab_split_pos - line_half) {
+				final_rgb = orig_straight;
+				final_a = orig_a;
+			} else if (abs(uv_orig.x - ab_split_pos) <= line_half) {
+				final_rgb = float3(0.95, 0.97, 1.0);
+				final_a = 1.0;
+			}
+		}
+	}
+
+	if (has_bg_bypass > 0.5) {
+		float4 bb = bg_bypass_srgb.Sample(linearClamp, uv_orig);
+		float bb_a = saturate(bb.a);
+		if (bb_a <= 1e-5 && max(max(bb.r, bb.g), bb.b) > 1e-4) {
+			bb_a = 1.0;
+		}
+		float out_a = saturate(final_a + bb_a * (1.0 - final_a));
+		float3 premul_out = (final_rgb * final_a) + bb.rgb * (1.0 - final_a);
+		final_rgb = out_a > 1e-4 ? saturate(premul_out / out_a) : float3(0.0, 0.0, 0.0);
+		final_a = out_a;
+	}
+
+	if (has_ui_layer > 0.5) {
+		float4 ui = ui_srgb.Sample(linearClamp, uv_orig);
+		float ui_a = saturate(ui.a);
+		if (ui_a <= 1e-5 && max(max(ui.r, ui.g), ui.b) > 1e-4) {
+			ui_a = 1.0;
+		}
+		float out_a = saturate(ui_a + final_a * (1.0 - ui_a));
+		float3 premul_out = ui.rgb + (final_rgb * final_a) * (1.0 - ui_a);
+		final_rgb = out_a > 1e-4 ? saturate(premul_out / out_a) : float3(0.0, 0.0, 0.0);
+		final_a = out_a;
+	}
+
+	return float4(saturate(final_rgb), saturate(final_a));
+}
+
+// =============================================================================
+// TECHNIQUE 1: FinalUberGrade (Fast 1-Pass Path when no geometric UV warp!)
+// =============================================================================
+float4 PSFinalUberGrade(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 base_s = image.Sample(linearClamp, uv);
+	float3 col = max(base_s.rgb, 0.0);
+	float alpha_out = saturate(base_s.a);
+
+	if (ca_strength > 0.001) {
+		float2 delta = uv - 0.5;
+		float r = length(delta * float2(aspect_ratio, 1.0));
+		float edge_r = max(0.0, r - ca_center_guard * 0.55);
+		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * ca_strength * 0.032;
+		if (ca_shift > 1e-6) {
+			float2 dir = delta / max(length(delta), 1e-4);
+			float2 off_rb = dir * ca_shift;
+			col.r = max(image.Sample(linearClamp, clamp(uv + off_rb, 0.0, 1.0)).r, 0.0);
+			col.b = max(image.Sample(linearClamp, clamp(uv - off_rb, 0.0, 1.0)).b, 0.0);
+		}
+	}
+
+	col = apply_glow_and_atmosphere(col, uv);
+	return finish_grade_and_output(col, alpha_out, uv, uv, uv, 1.0, 1.0, 0.0, 0.0);
+}
+
+// =============================================================================
+// TECHNIQUE 2: PreWarpGlowAtmos (Used ONLY before geometric UV warp: Fisheye/CRT/Glitch/Wave)
+// =============================================================================
+float4 PSPreWarpGlowAtmos(VertData v_in) : TARGET
+{
+	float4 base_s = image.Sample(linearClamp, v_in.uv);
+	float3 col = apply_glow_and_atmosphere(max(base_s.rgb, 0.0), v_in.uv);
+	return float4(col, saturate(base_s.a));
+}
+
+// =============================================================================
+// TECHNIQUE 3: LensAndGrade (Geometric UV Warp Final Pass reading pre_warp_ texture)
+// =============================================================================
+float4 PSLensAndGrade(VertData v_in) : TARGET
+{
+	float2 uv_orig = v_in.uv;
+	float2 uv = uv_orig;
+	float bezel_mask = 1.0;
+	float glitch_split = 0.0;
+	float glitch_flash = 0.0;
+	float signal_snow = 0.0;
+
+	if (fx_enabled > 0.5) {
+		if (abs(fx_fisheye) > 0.001) {
+			float2 p = (uv - 0.5) * 2.0;
+			float2 pa = float2(p.x * aspect_ratio, p.y);
+			float r = length(pa);
+			float max_r = length(float2(aspect_ratio, 1.0));
+			float rn = r / max(max_r, 1e-4);
+
+			if (fx_fisheye > 0.0) {
+				float k = fx_fisheye * 1.45;
+				float zoom = 1.0 - fx_fisheye * 0.24;
+				float theta = atan(rn * k) / max(atan(k), 1e-4);
+				float factor = (rn > 1e-4) ? (theta / rn) * zoom : zoom;
+				float barrel = lerp(1.0, 1.0 + rn * rn * fx_fisheye * 0.85, 0.72);
+				p = p * factor * barrel;
+			} else {
+				float k = -fx_fisheye * 0.65;
+				p = p / max(1.0 + rn * rn * k, 0.35);
+			}
+			uv = p * 0.5 + 0.5;
+		}
+
+		if (fx_crt_curvature > 0.001) {
+			float2 c = uv * 2.0 - 1.0;
+			float bend = lerp(8.5, 2.45, saturate(fx_crt_curvature));
+			float2 off = abs(c.yx) / bend;
+			c = c + c * off * off;
+			c *= 1.0 + fx_crt_curvature * 0.04;
+			uv = c * 0.5 + 0.5;
+			float2 edge = smoothstep(0.0, 0.022, uv) * smoothstep(0.0, 0.022, 1.0 - uv);
+			bezel_mask *= edge.x * edge.y;
+		}
+
+		if (fx_signal_wave > 0.001) {
+			float t = time_sec;
+			float wave1 = sin(uv.y * 18.0 - t * 6.5) * 0.0065;
+			float wave2 = sin(uv.y * 54.0 + t * 14.0) * 0.0028;
+			float bar_pos = frac(t * 0.24);
+			float bar_w = smoothstep(0.11, 0.0, abs(uv.y - bar_pos));
+			float jitter = (hash11(floor(uv.y * 240.0) + floor(t * 24.0) * 13.7) - 0.5) * 0.045 * bar_w;
+			uv.x += (wave1 + wave2 + jitter) * fx_signal_wave;
+
+			float snow_n = hash21(floor(uv * float2(320.0, 180.0)) + floor(t * 30.0) * 17.3);
+			signal_snow = bar_w * smoothstep(0.45, 0.98, snow_n) * fx_signal_wave;
+		}
+
+		if (fx_glitch > 0.001) {
+			float t_step = floor(time_sec * 14.0);
+			float burst = smoothstep(0.28, 0.85, hash11(t_step * 7.13));
+			float active = lerp(0.35, 1.0, burst) * fx_glitch;
+
+			float band_big = floor(uv.y * 14.0);
+			float r_big = hash11(band_big * 19.7 + t_step * 3.1);
+			float tear_big = step(1.0 - 0.28 * active, r_big) * (hash11(band_big + t_step * 11.3) - 0.5) * 0.14 * active;
+
+			float band_fine = floor(uv.y * 72.0);
+			float r_fine = hash11(band_fine * 43.1 + floor(time_sec * 28.0) * 5.7);
+			float tear_fine = step(1.0 - 0.18 * active, r_fine) * (hash11(band_fine * 3.1 + t_step) - 0.5) * 0.07 * active;
+
+			uv.x += tear_big + tear_fine;
+			glitch_split = (abs(tear_big) * 0.55 + abs(tear_fine) * 0.80 + 0.006 * active);
+			glitch_flash = step(1.0 - 0.09 * active, r_fine) * active;
+		}
+	}
+
+	float oob_fade = 1.0;
+	if (fx_enabled > 0.5 && (abs(fx_fisheye) > 0.001 || fx_crt_curvature > 0.001)) {
+		float2 b = smoothstep(-0.002, 0.008, uv) * smoothstep(-0.002, 0.008, 1.0 - uv);
+		oob_fade = b.x * b.y;
+	}
+
+	float2 uv_clamped = clamp(uv, 0.0, 1.0);
+	float4 base_s = image.Sample(linearClamp, uv_clamped);
+	float3 col = max(base_s.rgb, 0.0);
+	float alpha_out = saturate(base_s.a);
+
+	float extra_ca = (fx_enabled > 0.5) ? (abs(fx_fisheye) * 0.35 + fx_signal_wave * 0.18) : 0.0;
+	float eff_ca = ca_strength + extra_ca;
+	if (eff_ca > 0.001 || glitch_split > 0.0005) {
+		float2 delta = uv_clamped - 0.5;
+		float r = length(delta * float2(aspect_ratio, 1.0));
+		float edge_r = max(0.0, r - ca_center_guard * 0.55);
+		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * eff_ca * 0.032;
+		float2 dir = delta / max(length(delta), 1e-4);
+		float2 off_rb = dir * ca_shift + float2(glitch_split, 0.0);
+		if (length(off_rb) > 1e-6) {
+			col.r = max(image.Sample(linearClamp, clamp(uv_clamped + off_rb, 0.0, 1.0)).r, 0.0);
+			col.b = max(image.Sample(linearClamp, clamp(uv_clamped - off_rb, 0.0, 1.0)).b, 0.0);
+		}
+	}
+
+	return finish_grade_and_output(col, alpha_out, uv_orig, uv, uv_clamped, bezel_mask, oob_fade, glitch_flash, signal_snow);
+}
+
+technique FinalUberGrade
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSFinalUberGrade(v_in);
+	}
+}
+
+technique PreWarpGlowAtmos
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPreWarpGlowAtmos(v_in);
+	}
+}
+
+technique LensAndGrade
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLensAndGrade(v_in);
+	}
+}

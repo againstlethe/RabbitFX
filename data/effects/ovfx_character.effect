@@ -1,0 +1,558 @@
+// RabbitFX v0.9 - Mega-Fusion Single-Pass Linear Prep + BG Sculpture + Character Integration + Master Composite
+// Replaces 6 separate full-resolution 16F passes (lin_bg, lin_char, lin_fg, bg_lit, char_lit, merged_lin) with 1 pass!
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d bg_tex;      // raw_bg (sRGB premul) OR bg_dof (Linear 16F premul)
+uniform texture2d char_tex;    // raw_char (sRGB premul directly from SceneSplitter)
+uniform texture2d fg_tex;      // raw_fg (sRGB premul) OR fg_dof (Linear 16F premul)
+uniform texture2d bg_env;      // 1/16 res linear BG ambient light map
+
+uniform float2 texel_size;
+uniform float2 light_dir;      // Normalized 2D direction TOWARD the light source (UV space)
+uniform float3 light_color;    // Linear master light color
+uniform float3 shadow_color;   // Linear rich cinema shadow tint
+
+// Multi-plane parallax & layer flags
+uniform float  has_bg_layer;
+uniform float  has_char_layer;
+uniform float  has_fg_layer;
+uniform float  has_bg_env;
+uniform float  bg_is_linear;
+uniform float  fg_is_linear;
+uniform float  need_bg_lit;
+uniform float  need_char_lit;
+uniform float2 uv_off_bg;
+uniform float2 uv_off_char;
+uniform float2 uv_off_fg;
+uniform float  uv_scale;
+
+// Grounded Exposure & Subtractive Chiaroscuro Sculpture
+uniform float  bg_exposure_ev;
+uniform float  char_exposure_ev;
+uniform float  bg_ambient_dim;
+uniform float  char_ambient_dim;
+uniform float  char_dir_shade;
+uniform float  key_pool_strength;
+uniform float  key_pool_radius;
+uniform float2 key_pool_center;
+uniform float  shadow_depth_tint;
+
+// Cast Shadow + Inter-Layer Aerial Haze + Back Dust
+uniform float  cast_shadow_strength;
+uniform float  cast_shadow_offset;
+uniform float  cast_shadow_blur;
+uniform float  aerial_haze_strength;
+uniform float  aerial_haze_gradient;
+uniform float3 aerial_haze_color;
+uniform float  dust_back_strength;
+uniform float  dust_time;
+uniform float  aspect_ratio;
+
+// Character Integration (馴染ませ)
+uniform float  light_wrap_strength;
+uniform float  light_wrap_width;
+uniform float  light_wrap_bg_tint;
+
+uniform float  rim_strength;
+uniform float  rim_width;
+uniform float  rim_softness;
+uniform float  rim_opacity;
+uniform float  rim_bg_modulate;
+uniform float3 rim_color;
+
+uniform float  color_trace_strength;
+uniform float  edge_soften;
+uniform float  black_lift;
+uniform float  shadow_tint_strength;
+uniform float  bg_color_match;
+
+// Module 9: Theatrical Circular Followspot (剧场圆形聚光灯)
+uniform float  followspot_enabled;
+uniform float2 followspot_center;
+uniform float  followspot_radius;
+uniform float  followspot_softness;
+uniform float  followspot_aspect;
+uniform float  followspot_darkness;
+uniform float  followspot_intensity;
+uniform float3 followspot_color;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float luma_lin(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 srgb_to_lin_fast(float3 c)
+{
+	return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+float2 apply_parallax(float2 uv, float2 off)
+{
+	float s = max(uv_scale, 0.5);
+	return clamp((uv - 0.5) / s + 0.5 + off, 0.0, 1.0);
+}
+
+float rescue_alpha(float4 s)
+{
+	float a = saturate(s.a);
+	if (a <= 1e-5 && max(max(s.r, s.g), s.b) > 1e-4) {
+		return 1.0;
+	}
+	return a;
+}
+
+// Convert raw OBS sRGB premultiplied texture sample -> straight linear RGB + rescued alpha
+void decode_srgb_premul(float4 s, out float3 straight_lin, out float a)
+{
+	a = saturate(s.a);
+	if (a <= 1e-5) {
+		if (max(max(s.r, s.g), s.b) > 1e-4) {
+			a = 1.0;
+			straight_lin = srgb_to_lin_fast(saturate(s.rgb));
+			return;
+		}
+		a = 0.0;
+		straight_lin = float3(0.0, 0.0, 0.0);
+		return;
+	}
+	straight_lin = srgb_to_lin_fast(saturate(s.rgb / a));
+}
+
+float2 hash22(float2 p)
+{
+	float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float eval_key_pool(float2 uv)
+{
+	float2 d = (uv - key_pool_center) * float2(aspect_ratio * 0.62, 1.0);
+	float rad = max(key_pool_radius, 0.15);
+	float dist = length(d) / rad;
+	float pool = exp(-dist * dist * 1.45);
+	float dir_bias = smoothstep(-0.65, 0.55, dot(uv - key_pool_center, light_dir));
+	return saturate(pool * (0.72 + 0.42 * dir_bias));
+}
+
+void eval_followspot(float2 uv, out float disc, out float core, out float edge_ring)
+{
+	float2 d = (uv - followspot_center) * float2(aspect_ratio / max(followspot_aspect, 0.35), 1.0);
+	float r = length(d) / max(followspot_radius, 0.06);
+	float soft = saturate(followspot_softness);
+	float feather = lerp(0.05, 0.85, soft);
+	disc = smoothstep(1.0 + feather * 0.65, max(1.0 - feather * 0.65, 0.0), r);
+	core = disc * (0.76 + 0.24 * exp(-r * r * 1.45));
+	float er = (r - 0.95) / max(feather * 0.42, 0.07);
+	edge_ring = exp(-er * er * 2.2) * (1.0 - soft * 0.50);
+}
+
+float eval_back_dust(float2 uv, float t)
+{
+	float2 asp = float2(aspect_ratio, 1.0);
+	float acc = 0.0;
+
+	float2 g1 = uv * asp * 11.5 + float2(t * 0.12, -t * 0.18);
+	float2 id1 = floor(g1);
+	float2 f1 = frac(g1);
+	float2 r1 = hash22(id1);
+	float2 c1 = 0.2 + 0.6 * r1 + 0.12 * float2(sin(t * 0.9 + r1.x * 6.28), cos(t * 0.7 + r1.y * 6.28));
+	float d1 = length(f1 - c1);
+	float s1 = smoothstep(0.11 + 0.08 * r1.x, 0.015, d1);
+	float tw1 = 0.55 + 0.45 * sin(t * 1.4 + r1.y * 12.56);
+	acc += s1 * tw1 * step(0.42, r1.y);
+
+	float2 g2 = uv * asp * 7.2 + float2(-t * 0.08, -t * 0.11);
+	float2 id2 = floor(g2);
+	float2 f2 = frac(g2);
+	float2 r2 = hash22(id2 + 37.1);
+	float2 c2 = 0.25 + 0.5 * r2 + 0.14 * float2(cos(t * 0.6 + r2.y * 6.28), sin(t * 0.8 + r2.x * 6.28));
+	float d2 = length(f2 - c2);
+	float s2 = smoothstep(0.15 + 0.09 * r2.y, 0.025, d2);
+	float tw2 = 0.5 + 0.5 * sin(t * 1.1 + r2.x * 9.42);
+	acc += s2 * tw2 * 0.85 * step(0.48, r2.x);
+
+	return acc;
+}
+
+float4 PSSceneCompositeLit(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 uv_ch = apply_parallax(uv, uv_off_char);
+
+	// Shared key pool & theatrical circular followspot (evaluated at most ONCE per pixel!)
+	bool any_pool = (bg_ambient_dim > 0.001 || char_ambient_dim > 0.001 || char_dir_shade > 0.001 ||
+	                 key_pool_strength > 0.001 || aerial_haze_strength > 0.001);
+	float pool = any_pool ? eval_key_pool(uv) : 0.0;
+
+	float sp_disc = 1.0;
+	float sp_core = 0.0;
+	float sp_ring = 0.0;
+	float3 sp_hue = float3(1.0, 1.0, 1.0);
+	if (followspot_enabled > 0.5) {
+		eval_followspot(uv, sp_disc, sp_core, sp_ring);
+		float3 sp_norm = max(followspot_color, 0.04);
+		float sp_pk = max(max(sp_norm.r, sp_norm.g), sp_norm.b);
+		sp_hue = sp_norm / max(sp_pk, 0.05);
+	}
+
+	// =========================================================================
+	// 1. Background Layer (Inline Linear Decode + Sculpture + Cast Shadow + Haze + Back Dust)
+	// =========================================================================
+	float3 out_rgb = float3(0.0, 0.0, 0.0);
+	float out_a = 0.0;
+
+	if (has_bg_layer > 0.5) {
+		float3 bg_rgb = float3(0.0, 0.0, 0.0);
+		float bg_a = 0.0;
+
+		if (bg_is_linear > 0.5) {
+			float4 bg_s = bg_tex.Sample(linearClamp, uv);
+			bg_rgb = max(bg_s.rgb, 0.0);
+			bg_a = saturate(bg_s.a);
+		} else {
+			float4 bg_s = bg_tex.Sample(linearClamp, apply_parallax(uv, uv_off_bg));
+			float3 bg_str;
+			decode_srgb_premul(bg_s, bg_str, bg_a);
+			bg_rgb = bg_str * bg_a;
+		}
+
+		if (need_bg_lit > 0.5) {
+			if (abs(bg_exposure_ev) > 0.001) {
+				bg_rgb *= exp2(bg_exposure_ev);
+			}
+
+			if (bg_ambient_dim > 0.001 || key_pool_strength > 0.001) {
+				float keep = saturate(pool * key_pool_strength * 0.92);
+				float dim_mask = saturate(bg_ambient_dim * (1.0 - keep * 0.85));
+
+				float3 sh_norm = max(shadow_color, 0.02);
+				float sh_peak = max(max(sh_norm.r, sh_norm.g), sh_norm.b);
+				float3 sh_chroma = sh_norm / max(sh_peak, 0.05);
+				float3 deep_tint = lerp(float3(1.0, 1.0, 1.0), sh_chroma * 0.72 + 0.10, shadow_depth_tint);
+				float lum_scale = pow(max(1.0 - dim_mask, 0.04), 1.55);
+				bg_rgb = bg_rgb * lerp(float3(1.0, 1.0, 1.0), deep_tint * lum_scale, dim_mask);
+				bg_rgb += shadow_color * dim_mask * (0.04 + 0.14 * shadow_depth_tint) * bg_a;
+
+				if (key_pool_strength > 0.001) {
+					float bg_l = luma_lin(bg_rgb);
+					bg_rgb += light_color * pool * key_pool_strength * (0.08 + 0.24 * saturate(bg_l)) * bg_a;
+				}
+			}
+
+			if (cast_shadow_strength > 0.001 && has_char_layer > 0.5) {
+				const float2 kShadow8[8] = {
+					float2( 0.25000000,  0.00000000),
+					float2(-0.31951311,  0.29225222),
+					float2( 0.04889230, -0.55687560),
+					float2( 0.43087120,  0.50168716),
+					float2(-0.74344965, -0.10140330),
+					float2( 0.63899795, -0.52837636),
+					float2(-0.12506401,  0.89264718),
+					float2(-0.59693524, -0.76213354)
+				};
+				float2 shadow_shift = light_dir * cast_shadow_offset * texel_size;
+				shadow_shift.x += (uv.y - 0.5) * light_dir.x * cast_shadow_offset * 0.22 * texel_size.x;
+				float2 base_uv = uv_ch + shadow_shift;
+				float2 blur_scale = cast_shadow_blur * texel_size;
+
+				float sh_alpha = 0.0;
+				[unroll]
+				for (int i = 0; i < 8; ++i) {
+					sh_alpha += rescue_alpha(char_tex.Sample(linearClamp, base_uv + kShadow8[i] * blur_scale));
+				}
+				sh_alpha *= 0.125;
+
+				float3 shadow_mul = lerp(float3(1.0, 1.0, 1.0), saturate(shadow_color * 0.26),
+				                         saturate(sh_alpha * cast_shadow_strength * 1.15));
+				bg_rgb *= shadow_mul;
+			}
+
+			if (aerial_haze_strength > 0.001) {
+				float grad = lerp(1.0, smoothstep(1.05, 0.0, uv.y * 0.85 + (1.0 - aerial_haze_gradient) * 0.15),
+				                  aerial_haze_gradient);
+				float pool_boost = 0.65 + 0.55 * pool;
+				float haze_amt = saturate(aerial_haze_strength * (0.45 + 0.55 * grad) * pool_boost);
+				bg_rgb = lerp(bg_rgb, aerial_haze_color * (0.55 + 0.45 * luma_lin(bg_rgb)) * bg_a, haze_amt * 0.78)
+				       + aerial_haze_color * (haze_amt * 0.34) * bg_a;
+			}
+
+			if (dust_back_strength > 0.001) {
+				float d = eval_back_dust(uv, dust_time);
+				float3 dust_col = lerp(light_color, aerial_haze_color, 0.25);
+				bg_rgb += dust_col * d * dust_back_strength * 1.35 * bg_a;
+			}
+
+			// Module 9: Physical Theatrical Circular Followspot on Background Curtain
+			if (followspot_enabled > 0.5) {
+				float bg_out_gain = pow(max(1.0 - saturate(followspot_darkness), 0.025), 1.90);
+				float3 sh_n = max(shadow_color, 0.02);
+				float sh_p = max(max(sh_n.r, sh_n.g), sh_n.b);
+				float3 out_tint = lerp(float3(1.0, 1.0, 1.0), (sh_n / max(sh_p, 0.05)) * 0.78 + 0.14, 0.45);
+				float3 lit_tint = lerp(float3(1.0, 1.0, 1.0), sp_hue * 1.12, 0.56);
+				float3 bg_mul = lerp(out_tint * bg_out_gain, lit_tint * (1.0 + followspot_intensity * 0.46 * sp_core), sp_disc);
+				float bg_l0 = luma_lin(bg_rgb);
+				bg_rgb = bg_rgb * bg_mul;
+				bg_rgb += followspot_color * sp_core * followspot_intensity * (0.035 + 0.15 * saturate(bg_l0)) * bg_a;
+				bg_rgb += followspot_color * float3(1.12, 0.80, 0.50) * sp_ring * followspot_intensity * 0.042 * bg_a;
+			}
+		}
+
+		out_rgb = max(bg_rgb, 0.0);
+		out_a = bg_a;
+	}
+
+	// =========================================================================
+	// 2. Character Layer (Transparent pixels early-skip ALL integration ALU!)
+	// =========================================================================
+	if (has_char_layer > 0.5) {
+		float4 raw_ch = char_tex.Sample(linearClamp, uv_ch);
+		float3 col;
+		float a;
+		decode_srgb_premul(raw_ch, col, a);
+
+		if (a > 1e-4) {
+			if (need_char_lit > 0.5) {
+				float3 env_col = has_bg_env > 0.5 ? bg_env.Sample(linearClamp, uv).rgb : light_color * 0.30;
+
+				// 2a. Edge Feathering & Anime Color-Trace
+				if (color_trace_strength > 0.001 || edge_soften > 0.001) {
+					float2 d_in  = texel_size * 1.6;
+					float2 d_out = texel_size * (2.5 + edge_soften * 4.5);
+					float4 n0 = char_tex.Sample(linearClamp, uv_ch + float2(-d_in.x, 0.0));
+					float4 n1 = char_tex.Sample(linearClamp, uv_ch + float2( d_in.x, 0.0));
+					float4 n2 = char_tex.Sample(linearClamp, uv_ch + float2(0.0, -d_in.y));
+					float4 n3 = char_tex.Sample(linearClamp, uv_ch + float2(0.0,  d_in.y));
+
+					float a_near = 0.25 * (rescue_alpha(n0) + rescue_alpha(n1) + rescue_alpha(n2) + rescue_alpha(n3));
+					float a_far = a_near;
+					if (edge_soften > 0.001) {
+						float f0 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2(-d_out.x, -d_out.y) * 0.707));
+						float f1 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2( d_out.x, -d_out.y) * 0.707));
+						float f2 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2(-d_out.x,  d_out.y) * 0.707));
+						float f3 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2( d_out.x,  d_out.y) * 0.707));
+						a_far = 0.25 * (f0 + f1 + f2 + f3);
+						float a_avg_e = 0.50 * (a_near + a_far);
+						float feathered = min(a, lerp(a, a_avg_e * a_near, 0.92));
+						a = lerp(a, feathered, saturate(edge_soften));
+					}
+
+					if (color_trace_strength > 0.001) {
+						float lum_c = luma_lin(col);
+						if (lum_c < 0.28) {
+							float2 d_wide = texel_size * 3.5;
+							float4 w0 = char_tex.Sample(linearClamp, uv_ch + float2(-d_wide.x, 0.0));
+							float4 w1 = char_tex.Sample(linearClamp, uv_ch + float2( d_wide.x, 0.0));
+							float4 w2 = char_tex.Sample(linearClamp, uv_ch + float2(0.0, -d_wide.y));
+							float4 w3 = char_tex.Sample(linearClamp, uv_ch + float2(0.0,  d_wide.y));
+
+							float3 n_sum = n0.rgb + n1.rgb + n2.rgb + n3.rgb + w0.rgb + w1.rgb + w2.rgb + w3.rgb;
+							float n_a = max(n0.a + n1.a + n2.a + n3.a + w0.a + w1.a + w2.a + w3.a, 1e-4);
+							float3 n_col = srgb_to_lin_fast(saturate(n_sum / n_a));
+							float lum_n = luma_lin(n_col);
+							float a_avg = 0.50 * (a_near + a_far);
+
+							float is_dark_line  = smoothstep(0.24, 0.02, lum_c) * smoothstep(0.01, 0.10, lum_n - lum_c);
+							float is_outer_edge = smoothstep(0.96, 0.25, a_avg) * smoothstep(0.28, 0.02, lum_c);
+							float trace_mask = saturate(max(is_dark_line, is_outer_edge));
+
+							float3 trace_target = lerp(n_col * 0.72 + light_color * 0.16,
+							                           env_col * 0.55 + n_col * 0.45, has_bg_env * 0.40);
+							col = lerp(col, max(col, trace_target), trace_mask * saturate(color_trace_strength));
+						}
+					}
+				}
+
+				// 2b. Direct Character Exposure (EV)
+				if (abs(char_exposure_ev) > 0.001) {
+					col *= exp2(char_exposure_ev);
+				}
+
+				// 2c. Subtractive Chiaroscuro Grounding
+				if (char_ambient_dim > 0.001 || char_dir_shade > 0.001 || key_pool_strength > 0.001) {
+					float dir_proj = dot((uv - key_pool_center) * float2(aspect_ratio * 0.65, 1.0), light_dir);
+					float dir_lit = smoothstep(-0.48, 0.48, dir_proj);
+					float shadow_side = saturate(1.0 - dir_lit);
+
+					float pool_protect = saturate(pool * (0.35 + 0.65 * saturate(key_pool_strength)));
+					float shade_amt = saturate(char_ambient_dim * (1.0 - pool_protect * 0.85) + char_dir_shade * shadow_side * 0.85);
+
+					float3 sh_norm = max(shadow_color, 0.02);
+					float sh_peak = max(max(sh_norm.r, sh_norm.g), sh_norm.b);
+					float3 sh_chroma = sh_norm / max(sh_peak, 0.05);
+					float3 sh_hue = lerp(float3(1.0, 1.0, 1.0), sh_chroma * 0.76 + 0.10, shadow_depth_tint);
+					float dim_gain = pow(max(1.0 - shade_amt, 0.06), 1.50);
+					col *= lerp(float3(1.0, 1.0, 1.0), sh_hue * dim_gain, shade_amt);
+					col += shadow_color * shade_amt * shadow_depth_tint * 0.08;
+
+					float cur_lum = luma_lin(col);
+					float headroom = 1.0 - smoothstep(0.22, 0.72, cur_lum);
+					float key_hit = pool * (0.45 + 0.55 * dir_lit) * saturate(key_pool_strength);
+					float3 lt_norm = max(light_color, 0.05);
+					float lt_peak = max(max(lt_norm.r, lt_norm.g), lt_norm.b);
+					float3 key_tint = lerp(float3(1.0, 1.0, 1.0), (lt_norm / max(lt_peak, 0.05)) * 1.04, 0.45);
+					col *= (1.0 + key_hit * 0.08 * headroom);
+					col = lerp(col, col * key_tint, key_hit * 0.28);
+				}
+
+				// 2d. Environment Color Match & Shadow Tint
+				if (bg_color_match > 0.001 && has_bg_env > 0.5) {
+					float3 env_norm = clamp(env_col / max(luma_lin(env_col), 0.14), 0.30, 2.00);
+					float3 tinted = col * lerp(float3(1.0, 1.0, 1.0), env_norm, 0.78) + env_col * 0.14;
+					col = lerp(col, tinted, saturate(bg_color_match));
+				}
+
+				if (black_lift > 0.0005 || shadow_tint_strength > 0.001) {
+					float lum = luma_lin(col);
+					float shadow_w = pow(saturate(1.0 - lum * 3.0), 2.5);
+					float3 target_black = lerp(shadow_color, shadow_color * 0.65 + env_col * 0.35, has_bg_env * 0.45);
+					col += target_black * black_lift * shadow_w * 0.70;
+					col = lerp(col, max(col, target_black * 0.20), shadow_w * shadow_tint_strength * 0.30);
+				}
+
+				// 2e. Dual-Scale Optical Light Wrap (precomputed 8-direction ring)
+				if (light_wrap_strength > 0.001) {
+					const float2 kRing8[8] = {
+						float2( 1.0000000,  0.0000000),
+						float2( 0.7071068,  0.7071068),
+						float2( 0.0000000,  1.0000000),
+						float2(-0.7071068,  0.7071068),
+						float2(-1.0000000,  0.0000000),
+						float2(-0.7071068, -0.7071068),
+						float2( 0.0000000, -1.0000000),
+						float2( 0.7071068, -0.7071068)
+					};
+					float2 tight_s = (light_wrap_width * 0.35) * texel_size;
+					float2 wide_s  = (light_wrap_width * 1.10) * texel_size;
+					float occ_tight = 0.0;
+					float occ_wide = 0.0;
+					[unroll]
+					for (int i = 0; i < 8; ++i) {
+						float2 dir = kRing8[i];
+						occ_tight += rescue_alpha(char_tex.Sample(linearClamp, uv_ch + dir * tight_s));
+						occ_wide  += rescue_alpha(char_tex.Sample(linearClamp, uv_ch + dir * wide_s));
+					}
+					occ_tight *= 0.125;
+					occ_wide  *= 0.125;
+
+					float edge_tight = pow(saturate((1.0 - occ_tight) * 1.45) * a, 1.20);
+					float edge_wide  = pow(saturate((1.0 - occ_wide) * 1.25) * a, 1.45);
+
+					float3 wrap_src = lerp(light_color * 0.75, env_col * 1.10, light_wrap_bg_tint * has_bg_env);
+					float3 wrap_add = wrap_src * (edge_tight * 0.58 + edge_wide * 0.34) * light_wrap_strength;
+					col = col + wrap_add / (1.0 + col * 1.35);
+				}
+
+				// 2f. Directional Background-Modulated HDR Rim Light (adjustable Softness & Opacity!)
+				if (rim_strength > 0.001 && rim_opacity > 0.001) {
+					float soft = saturate(rim_softness);
+					float2 step_uv = light_dir * (rim_width * lerp(0.85, 1.45, soft)) * texel_size;
+					float2 perp = float2(-light_dir.y, light_dir.x) * (rim_width * lerp(0.22, 0.58, soft)) * texel_size;
+
+					float a_far   = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv));
+					float a_mid   = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.58));
+					float a_near  = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.25));
+					float a_side1 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.72 + perp));
+					float a_side2 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.72 - perp));
+
+					float occ = a_far * 0.30 + a_mid * 0.26 + a_near * 0.16 + (a_side1 + a_side2) * 0.14;
+					float raw_rim = saturate(a - occ);
+
+					if (raw_rim > 0.004) {
+						// soft=0 -> sharp anime cel edge; soft=1 -> buttery feathered studio rim glow
+						float rim_sharp = smoothstep(0.08, 0.15, raw_rim);
+						float rim_grad  = pow(smoothstep(0.005, lerp(0.32, 0.96, soft), raw_rim), lerp(0.90, 1.45, soft));
+						float rim_halo  = smoothstep(0.003, 0.98, raw_rim) * (0.20 + 0.55 * soft);
+						float rim_shape = lerp(rim_sharp * 1.12, rim_grad * 0.88 + rim_halo * 0.42, soft);
+
+						float bg_lum = luma_lin(env_col);
+						float bg_mod = lerp(1.0, saturate(0.32 + bg_lum * 1.45), rim_bg_modulate * has_bg_env);
+						float3 env_hue = clamp(env_col / max(bg_lum, 0.08), 0.45, 1.85);
+						float3 final_rim_col = lerp(rim_color, rim_color * 0.55 + rim_color * env_hue * 0.45,
+						                            rim_bg_modulate * has_bg_env * 0.65);
+
+						float3 rim_add = final_rim_col * rim_shape * bg_mod * rim_strength;
+						float3 col_with_rim = col + rim_add / (1.0 + col * 0.85);
+						col = lerp(col, col_with_rim, saturate(rim_opacity));
+					}
+				}
+
+				// 2g. Physical Theatrical Circular Followspot on Character
+				if (followspot_enabled > 0.5) {
+					float ch_out_gain = pow(max(1.0 - saturate(followspot_darkness * 0.80), 0.045), 1.65);
+					float3 sh_nc = max(shadow_color, 0.02);
+					float sh_pc = max(max(sh_nc.r, sh_nc.g), sh_nc.b);
+					float3 ch_out_tint = lerp(float3(1.0, 1.0, 1.0), (sh_nc / max(sh_pc, 0.05)) * 0.82 + 0.12, 0.40);
+					float ch_lum0 = luma_lin(col);
+					float ch_headroom = 1.0 - smoothstep(0.32, 0.88, ch_lum0);
+					float3 ch_lit_tint = lerp(float3(1.0, 1.0, 1.0), sp_hue * 1.08, 0.38);
+					float3 ch_lit = col * ch_lit_tint * (1.0 + followspot_intensity * (0.28 * ch_headroom + 0.10) * sp_core);
+					col = lerp(col * ch_out_tint * ch_out_gain, ch_lit, sp_disc);
+				}
+			}
+
+			// Premul Over onto BG
+			out_rgb = max(col, 0.0) * a + out_rgb * (1.0 - a);
+			out_a = a + out_a * (1.0 - a);
+		}
+	}
+
+	// =========================================================================
+	// 3. Foreground Layer (Premul Over onto BG + Character)
+	// =========================================================================
+	if (has_fg_layer > 0.5) {
+		float3 fg_rgb = float3(0.0, 0.0, 0.0);
+		float fg_a = 0.0;
+		if (fg_is_linear > 0.5) {
+			float4 fg_s = fg_tex.Sample(linearClamp, uv);
+			fg_rgb = max(fg_s.rgb, 0.0);
+			fg_a = saturate(fg_s.a);
+		} else {
+			float4 fg_s = fg_tex.Sample(linearClamp, apply_parallax(uv, uv_off_fg));
+			float3 fg_str;
+			decode_srgb_premul(fg_s, fg_str, fg_a);
+			fg_rgb = fg_str * fg_a;
+		}
+		if (fg_a > 1e-4) {
+			if (followspot_enabled > 0.5) {
+				float fg_out_gain = pow(max(1.0 - saturate(followspot_darkness * 0.88), 0.03), 1.75);
+				float3 fg_lit_tint = lerp(float3(1.0, 1.0, 1.0), sp_hue * 1.08, 0.42);
+				fg_rgb *= lerp(float3(fg_out_gain, fg_out_gain, fg_out_gain),
+				               fg_lit_tint * (1.0 + followspot_intensity * 0.18 * sp_core), sp_disc);
+			}
+			out_rgb = fg_rgb + out_rgb * (1.0 - fg_a);
+			out_a = fg_a + out_a * (1.0 - fg_a);
+		}
+	}
+
+	return float4(max(out_rgb, 0.0), saturate(out_a));
+}
+
+technique SceneCompositeLit
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSSceneCompositeLit(v_in);
+	}
+}

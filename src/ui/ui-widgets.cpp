@@ -1,0 +1,758 @@
+/*
+ * RabbitFX v4 - Modern Dark Studio UI Widgets & Live Screen Eyedropper
+ * Copyright (C) 2026 RabbitFX Contributors (againstlethe)
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ */
+
+#include "ui-widgets.hpp"
+
+#include "i18n.hpp"
+
+#include <QColorDialog>
+#include <QCursor>
+#include <QEnterEvent>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QKeyEvent>
+#include <QLinearGradient>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QScreen>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include <algorithm>
+#include <cmath>
+
+namespace ovfx {
+
+QColor to_qcolor(const Color3 &c)
+{
+	return QColor::fromRgbF(std::clamp(c.r, 0.0f, 1.0f), std::clamp(c.g, 0.0f, 1.0f),
+				std::clamp(c.b, 0.0f, 1.0f));
+}
+
+Color3 from_qcolor(const QColor &c)
+{
+	return {static_cast<float>(c.redF()), static_cast<float>(c.greenF()), static_cast<float>(c.blueF())};
+}
+
+// =============================================================================
+// PillToggleSwitch
+// =============================================================================
+
+PillToggleSwitch::PillToggleSwitch(QWidget *parent) : QAbstractButton(parent)
+{
+	setCheckable(true);
+	setFixedSize(38, 20);
+	setCursor(Qt::PointingHandCursor);
+}
+
+void PillToggleSwitch::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing, true);
+
+	const QRectF r = rect().adjusted(1, 1, -1, -1);
+	const qreal rad = r.height() * 0.5;
+
+	if (isChecked()) {
+		QLinearGradient grad(r.topLeft(), r.topRight());
+		grad.setColorAt(0.0, QColor("#5B7CFA"));
+		grad.setColorAt(1.0, QColor("#38BDF8"));
+		p.setPen(Qt::NoPen);
+		p.setBrush(grad);
+	} else {
+		p.setPen(QPen(QColor("#333B4F"), 1.0));
+		p.setBrush(QColor("#202533"));
+	}
+	p.drawRoundedRect(r, rad, rad);
+
+	const qreal knob_d = r.height() - 4.0;
+	const qreal knob_x = isChecked() ? (r.right() - knob_d - 2.0) : (r.left() + 2.0);
+	const QRectF knob(knob_x, r.top() + 2.0, knob_d, knob_d);
+	p.setPen(Qt::NoPen);
+	p.setBrush(isChecked() ? QColor("#FFFFFF") : QColor("#94A3B8"));
+	p.drawEllipse(knob);
+}
+
+// =============================================================================
+// InfoCircleButton (100% perfect anti-aliased circle + geometric vector "i")
+// =============================================================================
+
+InfoCircleButton::InfoCircleButton(int diameter, QWidget *parent) : QAbstractButton(parent), diameter_(diameter)
+{
+	setCheckable(true);
+	setFixedSize(diameter_, diameter_);
+	setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+	setCursor(Qt::PointingHandCursor);
+	setFocusPolicy(Qt::NoFocus);
+	setAttribute(Qt::WA_Hover, true);
+}
+
+void InfoCircleButton::enterEvent(QEnterEvent *event)
+{
+	hovered_ = true;
+	update();
+	QAbstractButton::enterEvent(event);
+}
+
+void InfoCircleButton::leaveEvent(QEvent *event)
+{
+	hovered_ = false;
+	update();
+	QAbstractButton::leaveEvent(event);
+}
+
+void InfoCircleButton::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing, true);
+
+	const qreal d = static_cast<qreal>(std::min(width(), height()));
+	const qreal cx = width() * 0.5;
+	const qreal cy = height() * 0.5;
+	const qreal stroke_w = (d >= 16.0) ? 1.25 : 1.15;
+	const qreal r = d * 0.5 - stroke_w * 0.5 - 0.4;
+
+	QColor ring_col(0x64, 0x74, 0x8B);
+	QColor fill_col(0, 0, 0, 0);
+	QColor glyph_col(0x94, 0xA3, 0xB8);
+
+	if (isChecked()) {
+		ring_col = QColor(0x38, 0xBD, 0xF8);
+		fill_col = QColor(56, 189, 248, 52);
+		glyph_col = QColor(0xE0, 0xF2, 0xFE);
+	} else if (hovered_) {
+		ring_col = QColor(0x38, 0xBD, 0xF8);
+		fill_col = QColor(56, 189, 248, 28);
+		glyph_col = QColor(0xF1, 0xF5, 0xF9);
+	}
+
+	// Exact circular ring
+	p.setPen(QPen(ring_col, stroke_w));
+	p.setBrush(fill_col);
+	p.drawEllipse(QPointF(cx, cy), r, r);
+
+	// Clean geometric vector "i" (centered dot + rounded vertical stem)
+	const qreal dot_r = std::max(0.85, r * 0.145);
+	const qreal dot_y = cy - r * 0.44;
+	p.setPen(Qt::NoPen);
+	p.setBrush(glyph_col);
+	p.drawEllipse(QPointF(cx, dot_y), dot_r, dot_r);
+
+	QPen stem_pen(glyph_col, std::max(1.30, r * 0.22), Qt::SolidLine, Qt::RoundCap);
+	p.setPen(stem_pen);
+	p.drawLine(QPointF(cx, cy - r * 0.04), QPointF(cx, cy + r * 0.47));
+}
+
+// =============================================================================
+// SegmentedNavBar
+// =============================================================================
+
+SegmentedNavBar::SegmentedNavBar(const QStringList &labels, QWidget *parent) : QFrame(parent)
+{
+	setObjectName("ovfxSegBar");
+	setStyleSheet(
+		"QFrame#ovfxSegBar { background: #141720; border: 1px solid #252B3B; border-radius: 9px; padding: 2px; }");
+	auto *lay = new QHBoxLayout(this);
+	lay->setContentsMargins(3, 3, 3, 3);
+	lay->setSpacing(3);
+
+	for (int i = 0; i < labels.size(); ++i) {
+		auto *btn = new QPushButton(labels[i]);
+		btn->setCursor(Qt::PointingHandCursor);
+		btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+		btn->setMinimumWidth(0);
+		btn->setFixedHeight(28);
+		lay->addWidget(btn, 1);
+		buttons_.push_back(btn);
+
+		connect(btn, &QPushButton::clicked, this, [this, i]() { setCurrentIndex(i); });
+	}
+	updateStyles();
+}
+
+void SegmentedNavBar::setCurrentIndex(int index)
+{
+	if (index < 0 || index >= static_cast<int>(buttons_.size()))
+		return;
+	if (current_index_ == index)
+		return;
+	current_index_ = index;
+	updateStyles();
+	emit currentChanged(index);
+}
+
+void SegmentedNavBar::updateStyles()
+{
+	for (int i = 0; i < static_cast<int>(buttons_.size()); ++i) {
+		if (i == current_index_) {
+			buttons_[i]->setStyleSheet(
+				"QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5B7CFA, stop:1 #38BDF8); "
+				"color: #FFFFFF; font-weight: bold; font-size: 12px; border: none; border-radius: 6px; padding: 0 4px; }");
+		} else {
+			buttons_[i]->setStyleSheet(
+				"QPushButton { background: transparent; color: #94A3B8; font-size: 12px; border: none; border-radius: 6px; padding: 0 4px; }"
+				"QPushButton:hover { background: #1E2332; color: #E2E8F0; }");
+		}
+	}
+}
+
+// =============================================================================
+// StudioCard (Minimal icon+short title header; 1-line plain-Chinese hint expands on "?" click)
+// =============================================================================
+
+StudioCard::StudioCard(const QString &title, const QString &help_hint, QWidget *parent) : QFrame(parent)
+{
+	setObjectName("ovfxStudioCard");
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	setStyleSheet(
+		"QFrame#ovfxStudioCard { background: #171B24; border: 1px solid #252B3B; border-radius: 10px; }");
+
+	body_layout_ = new QVBoxLayout(this);
+	body_layout_->setContentsMargins(10, 9, 10, 10);
+	body_layout_->setSpacing(7);
+
+	QLabel *hint_lbl = nullptr;
+	if (!help_hint.isEmpty()) {
+		hint_lbl = new QLabel(help_hint);
+		hint_lbl->setWordWrap(true);
+		hint_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		hint_lbl->setStyleSheet(
+			"QLabel { color: #94A3B8; font-size: 11px; background: rgba(56, 189, 248, 0.08); "
+			"border-left: 2px solid #38BDF8; border-radius: 4px; padding: 4px 7px; }");
+		hint_lbl->setVisible(false);
+	}
+
+	if (!title.isEmpty()) {
+		auto *hdr = new QHBoxLayout();
+		hdr->setContentsMargins(0, 0, 0, 0);
+		hdr->setSpacing(5);
+		auto *dot = new QFrame();
+		dot->setFixedSize(4, 14);
+		dot->setStyleSheet(
+			"background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #80DFE3, stop:1 #5B7CFA); border-radius: 2px;");
+		auto *t_lbl = new QLabel(title);
+		t_lbl->setStyleSheet("color: #F1F5F9; font-weight: 600; font-size: 12.5px; background: transparent;");
+		t_lbl->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+		hdr->addWidget(dot);
+		hdr->addWidget(t_lbl);
+
+		if (hint_lbl) {
+			auto *help_btn = new InfoCircleButton(16);
+			help_btn->setToolTip(LQ("点一下展开/收起使用说明", "Click to expand/collapse guide"));
+			connect(help_btn, &QAbstractButton::toggled, hint_lbl, &QLabel::setVisible);
+			hdr->addWidget(help_btn, 0, Qt::AlignVCenter);
+		}
+		hdr->addStretch(1);
+		body_layout_->addLayout(hdr);
+	}
+	if (hint_lbl) {
+		body_layout_->addWidget(hint_lbl);
+	}
+}
+
+// =============================================================================
+// CollapsibleCard (Compact header; reveals 1-line plain-Chinese usage hint when expanded)
+// =============================================================================
+
+CollapsibleCard::CollapsibleCard(const QString &title, bool expanded, const QString &help_hint, QWidget *parent)
+	: QFrame(parent), title_(title), expanded_(expanded)
+{
+	setObjectName("ovfxCollapseCard");
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	setStyleSheet(
+		"QFrame#ovfxCollapseCard { background: #171B24; border: 1px solid #252B3B; border-radius: 10px; }");
+
+	auto *outer = new QVBoxLayout(this);
+	outer->setContentsMargins(0, 0, 0, 0);
+	outer->setSpacing(0);
+
+	header_btn_ = new QPushButton();
+	header_btn_->setCursor(Qt::PointingHandCursor);
+	header_btn_->setFixedHeight(34);
+	header_btn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	header_btn_->setStyleSheet(
+		"QPushButton { background: transparent; color: #F1F5F9; font-weight: 600; font-size: 12.5px; "
+		"border: none; text-align: left; padding: 0 12px; }"
+		"QPushButton:hover { background: rgba(99, 102, 241, 0.08); border-radius: 9px; }");
+
+	body_widget_ = new QWidget();
+	body_widget_->setStyleSheet("background: transparent;");
+	body_layout_ = new QVBoxLayout(body_widget_);
+	body_layout_->setContentsMargins(10, 2, 10, 10);
+	body_layout_->setSpacing(7);
+
+	if (!help_hint.isEmpty()) {
+		auto *hint_lbl = new QLabel(help_hint);
+		hint_lbl->setWordWrap(true);
+		hint_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		hint_lbl->setStyleSheet(
+			"QLabel { color: #94A3B8; font-size: 11px; background: rgba(56, 189, 248, 0.07); "
+			"border-left: 2px solid #38BDF8; border-radius: 4px; padding: 4px 7px; }");
+		body_layout_->addWidget(hint_lbl);
+	}
+
+	outer->addWidget(header_btn_);
+	outer->addWidget(body_widget_);
+
+	connect(header_btn_, &QPushButton::clicked, this, [this]() { setExpanded(!expanded_); });
+	setExpanded(expanded);
+}
+
+void CollapsibleCard::setExpanded(bool expanded)
+{
+	expanded_ = expanded;
+	header_btn_->setText((expanded_ ? "▾  " : "▸  ") + title_);
+	body_widget_->setVisible(expanded_);
+}
+
+// =============================================================================
+// ScreenEyedropperOverlay (Live DPI-Exact Desktop Magnifier Eyedropper)
+// =============================================================================
+
+ScreenEyedropperOverlay::ScreenEyedropperOverlay(QWidget *parent) : QWidget(parent)
+{
+	setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool);
+	setAttribute(Qt::WA_DeleteOnClose, true);
+	setFocusPolicy(Qt::StrongFocus);
+	setMouseTracking(true);
+	setCursor(Qt::CrossCursor);
+
+	captureDesktopSnapshot();
+
+	// Cover full virtual desktop across all monitors in Qt logical coordinates
+	QRect vgeo;
+	for (QScreen *s : QGuiApplication::screens()) {
+		vgeo = vgeo.united(s->geometry());
+	}
+	setGeometry(vgeo);
+}
+
+void ScreenEyedropperOverlay::captureDesktopSnapshot()
+{
+#ifdef _WIN32
+	virt_x_ = GetSystemMetrics(SM_XVIRTUALSCREEN);
+	virt_y_ = GetSystemMetrics(SM_YVIRTUALSCREEN);
+	virt_w_ = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+	virt_h_ = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	if (virt_w_ <= 0 || virt_h_ <= 0)
+		return;
+
+	HDC hScreen = GetDC(nullptr);
+	HDC hMem = CreateCompatibleDC(hScreen);
+
+	BITMAPINFO bmi = {};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = virt_w_;
+	bmi.bmiHeader.biHeight = -virt_h_; // top-down DIB
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	void *bits = nullptr;
+	HBITMAP hBmp = CreateDIBSection(hScreen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+	if (hBmp && bits) {
+		HGDIOBJ old = SelectObject(hMem, hBmp);
+		BitBlt(hMem, 0, 0, virt_w_, virt_h_, hScreen, virt_x_, virt_y_, SRCCOPY | CAPTUREBLT);
+		SelectObject(hMem, old);
+
+		desktop_img_ = QImage(static_cast<const uchar *>(bits), virt_w_, virt_h_, virt_w_ * 4,
+				      QImage::Format_RGB32)
+				       .copy();
+		DeleteObject(hBmp);
+	}
+	DeleteDC(hMem);
+	ReleaseDC(nullptr, hScreen);
+#endif
+}
+
+QColor ScreenEyedropperOverlay::sampleAtPhysical(int px, int py) const
+{
+	int ix = std::clamp(px - virt_x_, 0, std::max(0, desktop_img_.width() - 1));
+	int iy = std::clamp(py - virt_y_, 0, std::max(0, desktop_img_.height() - 1));
+	if (desktop_img_.isNull())
+		return QColor(255, 255, 255);
+	return desktop_img_.pixelColor(ix, iy);
+}
+
+void ScreenEyedropperOverlay::updateHoverFromCursor()
+{
+#ifdef _WIN32
+	POINT pt{};
+	if (GetCursorPos(&pt)) {
+		cur_phys_x_ = pt.x;
+		cur_phys_y_ = pt.y;
+		cur_color_ = sampleAtPhysical(pt.x, pt.y);
+	}
+#endif
+	cur_local_pos_ = mapFromGlobal(QCursor::pos());
+	has_cursor_ = true;
+	emit colorHovered(from_qcolor(cur_color_));
+	update();
+}
+
+void ScreenEyedropperOverlay::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	// Draw crisp frozen desktop snapshot underneath so live loupe has zero flicker & zero alpha bias
+	if (!desktop_img_.isNull()) {
+		p.drawImage(rect(), desktop_img_);
+	}
+
+	if (!has_cursor_)
+		return;
+
+	p.setRenderHint(QPainter::Antialiasing, true);
+
+	// Top-center floating instruction pill on the active cursor monitor
+	QString tip = LQ("移动鼠标瞄准 OBS 画面取色  |  左键确认  |  右键 / Esc 取消",
+			 "Aim cursor over OBS preview to pick  |  Left-click Confirm  |  Right-click / Esc Cancel");
+	QFont tip_f = font();
+	tip_f.setPointSize(10);
+	tip_f.setBold(true);
+	p.setFont(tip_f);
+	QRect scr_rect = rect();
+	if (QScreen *active_scr = QGuiApplication::screenAt(QCursor::pos())) {
+		scr_rect = QRect(mapFromGlobal(active_scr->geometry().topLeft()), active_scr->geometry().size());
+	}
+	int tip_w = std::min(440, std::max(260, scr_rect.width() - 32));
+	QRect tip_box(scr_rect.center().x() - tip_w / 2, scr_rect.top() + 24, tip_w, 34);
+	p.setPen(QPen(QColor("#38BDF8"), 1.2));
+	p.setBrush(QColor(16, 18, 24, 228));
+	p.drawRoundedRect(tip_box, 17, 17);
+	p.setPen(QColor("#F8FAFC"));
+	p.drawText(tip_box, Qt::AlignCenter, tip);
+
+	// Magnifier loupe positioned cleanly offset from cursor (flips near screen edges)
+	const int loupe_size = 132;
+	int lx = cur_local_pos_.x() + 26;
+	int ly = cur_local_pos_.y() + 26;
+	if (lx + loupe_size + 12 > width())
+		lx = cur_local_pos_.x() - loupe_size - 26;
+	if (ly + loupe_size + 42 > height())
+		ly = cur_local_pos_.y() - loupe_size - 52;
+
+	QRect loupe_rect(lx, ly, loupe_size, loupe_size);
+
+	// Circular pixel zoom grid (11x11 physical pixels magnified 12x)
+	QPainterPath clip;
+	clip.addEllipse(loupe_rect);
+	p.save();
+	p.setClipPath(clip);
+	const int grid = 11;
+	const int half = grid / 2;
+	const qreal cell = static_cast<qreal>(loupe_size) / grid;
+	for (int dy = -half; dy <= half; ++dy) {
+		for (int dx = -half; dx <= half; ++dx) {
+			QColor c = sampleAtPhysical(cur_phys_x_ + dx, cur_phys_y_ + dy);
+			QRectF cr(lx + (dx + half) * cell, ly + (dy + half) * cell, cell + 0.5, cell + 0.5);
+			p.fillRect(cr, c);
+		}
+	}
+	// Subtle pixel grid + crisp center target square
+	p.setPen(QPen(QColor(255, 255, 255, 45), 0.7));
+	for (int i = 1; i < grid; ++i) {
+		p.drawLine(QPointF(lx + i * cell, ly), QPointF(lx + i * cell, ly + loupe_size));
+		p.drawLine(QPointF(lx, ly + i * cell), QPointF(lx + loupe_size, ly + i * cell));
+	}
+	QRectF center_cell(lx + half * cell, ly + half * cell, cell, cell);
+	p.setPen(QPen(Qt::white, 2.0));
+	p.setBrush(Qt::NoBrush);
+	p.drawRect(center_cell);
+	p.restore();
+
+	// Outer glowing ring tinted by currently sampled color
+	p.setPen(QPen(cur_color_, 5.0));
+	p.setBrush(Qt::NoBrush);
+	p.drawEllipse(loupe_rect.adjusted(-2, -2, 2, 2));
+	p.setPen(QPen(QColor("#0F172A"), 1.5));
+	p.drawEllipse(loupe_rect.adjusted(-5, -5, 5, 5));
+
+	// Hex readout pill below loupe
+	QRect hex_rect(lx + 10, ly + loupe_size + 8, loupe_size - 20, 26);
+	p.setPen(QPen(QColor("#334155"), 1.0));
+	p.setBrush(QColor(16, 18, 24, 235));
+	p.drawRoundedRect(hex_rect, 8, 8);
+	p.setPen(Qt::NoPen);
+	p.setBrush(cur_color_);
+	p.drawEllipse(QRect(hex_rect.left() + 8, hex_rect.top() + 6, 14, 14));
+	p.setPen(QColor("#F8FAFC"));
+	QFont hf = font();
+	hf.setPointSize(9);
+	hf.setBold(true);
+	p.setFont(hf);
+	p.drawText(hex_rect.adjusted(26, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, cur_color_.name().toUpper());
+}
+
+void ScreenEyedropperOverlay::mouseMoveEvent(QMouseEvent *event)
+{
+	updateHoverFromCursor();
+	event->accept();
+}
+
+void ScreenEyedropperOverlay::mousePressEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton) {
+		updateHoverFromCursor();
+		emit colorPicked(from_qcolor(cur_color_));
+		close();
+	} else {
+		emit cancelled();
+		close();
+	}
+	event->accept();
+}
+
+void ScreenEyedropperOverlay::keyPressEvent(QKeyEvent *event)
+{
+	if (event->key() == Qt::Key_Escape) {
+		emit cancelled();
+		close();
+		event->accept();
+		return;
+	}
+	QWidget::keyPressEvent(event);
+}
+
+void ScreenEyedropperOverlay::pickColor(QWidget *, const Color3 &initial_color,
+					std::function<void(const Color3 &)> on_hover,
+					std::function<void(const Color3 &)> on_pick, std::function<void()> on_cancel)
+{
+	auto *overlay = new ScreenEyedropperOverlay(nullptr);
+	connect(overlay, &ScreenEyedropperOverlay::colorHovered, overlay, [on_hover](const Color3 &c) {
+		if (on_hover)
+			on_hover(c);
+	});
+	connect(overlay, &ScreenEyedropperOverlay::colorPicked, overlay, [on_pick](const Color3 &c) {
+		if (on_pick)
+			on_pick(c);
+	});
+	connect(overlay, &ScreenEyedropperOverlay::cancelled, overlay, [initial_color, on_hover, on_cancel]() {
+		if (on_hover)
+			on_hover(initial_color);
+		if (on_cancel)
+			on_cancel();
+	});
+
+	overlay->show();
+	overlay->raise();
+	overlay->activateWindow();
+	overlay->setFocus();
+	overlay->updateHoverFromCursor();
+}
+
+// =============================================================================
+// ColorControlWidget ([Swatch #HEX] + [吸色])
+// =============================================================================
+
+ColorControlWidget::ColorControlWidget(const QString &title, QWidget *parent) : QWidget(parent), title_(title)
+{
+	auto *lay = new QHBoxLayout(this);
+	lay->setContentsMargins(0, 0, 0, 0);
+	lay->setSpacing(5);
+
+	swatch_btn_ = new QPushButton();
+	swatch_btn_->setFixedHeight(24);
+	swatch_btn_->setMinimumWidth(56);
+	swatch_btn_->setMaximumWidth(74);
+	swatch_btn_->setCursor(Qt::PointingHandCursor);
+	swatch_btn_->setToolTip(LQ("点击打开调色盘精细选色", "Click to open color picker"));
+
+	dropper_btn_ = new QPushButton(LQ("吸色", "Pick"));
+	dropper_btn_->setFixedHeight(24);
+	dropper_btn_->setFixedWidth(is_en() ? 42 : 38);
+	dropper_btn_->setCursor(Qt::PointingHandCursor);
+	dropper_btn_->setToolTip(LQ("直接从 OBS 画面/屏幕任意位置吸取颜色（带 11×11 放大镜实时预览）",
+				    "Sample any pixel on screen with an 11x11 live magnifier loupe"));
+	dropper_btn_->setStyleSheet(
+		"QPushButton { background: #1F2636; color: #7DD3FC; font-size: 11px; font-weight: bold; "
+		"border: 1px solid #2E3950; border-radius: 5px; padding: 0 4px; }"
+		"QPushButton:hover { background: #26324A; border-color: #38BDF8; color: #FFFFFF; }");
+
+	lay->addWidget(swatch_btn_);
+	lay->addWidget(dropper_btn_);
+
+	updateSwatchStyle();
+
+	connect(swatch_btn_, &QPushButton::clicked, this, [this]() {
+		QColor chosen = QColorDialog::getColor(to_qcolor(color_), this, title_);
+		if (chosen.isValid()) {
+			color_ = from_qcolor(chosen);
+			updateSwatchStyle();
+			emit colorChanged(color_);
+		}
+	});
+	connect(dropper_btn_, &QPushButton::clicked, this, &ColorControlWidget::startEyedropper);
+}
+
+void ColorControlWidget::setColor(const Color3 &c)
+{
+	color_ = c;
+	updateSwatchStyle();
+}
+
+void ColorControlWidget::updateSwatchStyle()
+{
+	QColor qc = to_qcolor(color_);
+	// Pick crisp contrasting label color based on swatch luminance
+	double lum = 0.299 * qc.redF() + 0.587 * qc.greenF() + 0.114 * qc.blueF();
+	QString txt_col = lum > 0.56 ? "#0F172A" : "#F8FAFC";
+	swatch_btn_->setText(qc.name().toUpper());
+	swatch_btn_->setStyleSheet(
+		QString("QPushButton { background-color: %1; color: %2; font-size: 10px; font-weight: bold; "
+			"border: 1px solid rgba(255,255,255,0.22); border-radius: 5px; padding: 0 6px; }"
+			"QPushButton:hover { border: 1px solid #FFFFFF; }")
+			.arg(qc.name(), txt_col));
+}
+
+void ColorControlWidget::startEyedropper()
+{
+	Color3 before = color_;
+	ScreenEyedropperOverlay::pickColor(
+		this, before,
+		[this](const Color3 &live_c) {
+			color_ = live_c;
+			updateSwatchStyle();
+			emit colorPreviewed(live_c);
+		},
+		[this](const Color3 &picked) {
+			color_ = picked;
+			updateSwatchStyle();
+			emit colorChanged(picked);
+		},
+		[this, before]() {
+			color_ = before;
+			updateSwatchStyle();
+		});
+}
+
+// =============================================================================
+// PresetCardButton (Modern Dual-Color Strip Preset Card)
+// =============================================================================
+
+PresetCardButton::PresetCardButton(const QString &id, const QString &name, const QString &pack, const QString &desc,
+				   bool is_builtin, const Color3 &light_col, const Color3 &shadow_col, QWidget *parent,
+				   int asset_layer_count, bool has_remote_assets)
+	: QFrame(parent), id_(id)
+{
+	setObjectName("ovfxPresetCard");
+	setCursor(Qt::PointingHandCursor);
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	setToolTip(desc);
+
+	auto *row = new QHBoxLayout(this);
+	row->setContentsMargins(8, 7, 8, 7);
+	row->setSpacing(8);
+
+	// Dual-color vertical mood swatch strip (Key Light -> Shadow Tint)
+	auto *strip = new QFrame();
+	strip->setFixedSize(6, 36);
+	strip->setStyleSheet(QString("border-radius: 3px; background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+				     "stop:0 %1, stop:1 %2);")
+				     .arg(to_qcolor(light_col).name(), to_qcolor(shadow_col).name()));
+	row->addWidget(strip);
+
+	auto *col = new QVBoxLayout();
+	col->setContentsMargins(0, 0, 0, 0);
+	col->setSpacing(2);
+
+	auto *top = new QHBoxLayout();
+	top->setSpacing(4);
+	auto *name_lbl = new QLabel(name);
+	name_lbl->setStyleSheet("color: #F8FAFC; font-weight: bold; font-size: 12px; background: transparent;");
+	name_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+	top->addWidget(name_lbl, 1);
+
+	if (asset_layer_count > 0) {
+		auto *layer_badge = new QLabel(LQ("%1 %2层", "%1 %2L")
+						       .arg(has_remote_assets ? "☁" : "🖼")
+						       .arg(asset_layer_count));
+		layer_badge->setStyleSheet(
+			has_remote_assets
+				? "background: rgba(16, 185, 129, 0.22); color: #6EE7B7; font-size: 10px; "
+				  "font-weight: bold; padding: 1px 6px; border-radius: 7px;"
+				: "background: rgba(245, 158, 11, 0.20); color: #FCD34D; font-size: 10px; "
+				  "font-weight: bold; padding: 1px 6px; border-radius: 7px;");
+		top->addWidget(layer_badge);
+	}
+
+	auto *badge = new QLabel(is_builtin ? LQ("免费", "Free") : pack);
+	badge->setStyleSheet(is_builtin
+				     ? "background: rgba(56, 189, 248, 0.16); color: #7DD3FC; font-size: 10px; "
+				       "padding: 1px 6px; border-radius: 7px;"
+				     : "background: rgba(168, 85, 247, 0.22); color: #D8B4FE; font-size: 10px; "
+				       "padding: 1px 6px; border-radius: 7px;");
+	top->addWidget(badge);
+
+	auto *desc_lbl = new QLabel(desc);
+	desc_lbl->setWordWrap(true);
+	desc_lbl->setMaximumHeight(34);
+	desc_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	desc_lbl->setStyleSheet("color: #8B95AB; font-size: 10.5px; background: transparent;");
+
+	col->addLayout(top);
+	col->addWidget(desc_lbl);
+	row->addLayout(col, 1);
+
+	refreshStyle();
+}
+
+void PresetCardButton::setSelected(bool selected)
+{
+	selected_ = selected;
+	refreshStyle();
+}
+
+void PresetCardButton::mousePressEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton) {
+		emit clicked(id_);
+		event->accept();
+		return;
+	}
+	QFrame::mousePressEvent(event);
+}
+
+void PresetCardButton::enterEvent(QEnterEvent *event)
+{
+	hovered_ = true;
+	refreshStyle();
+	QFrame::enterEvent(event);
+}
+
+void PresetCardButton::leaveEvent(QEvent *event)
+{
+	hovered_ = false;
+	refreshStyle();
+	QFrame::leaveEvent(event);
+}
+
+void PresetCardButton::refreshStyle()
+{
+	if (selected_) {
+		setStyleSheet(
+			"QFrame#ovfxPresetCard { background: rgba(91, 124, 250, 0.16); "
+			"border: 1.5px solid #5B7CFA; border-radius: 9px; }");
+	} else if (hovered_) {
+		setStyleSheet(
+			"QFrame#ovfxPresetCard { background: #1E2433; border: 1px solid #3B4763; border-radius: 9px; }");
+	} else {
+		setStyleSheet(
+			"QFrame#ovfxPresetCard { background: #141822; border: 1px solid #242A3B; border-radius: 9px; }");
+	}
+}
+
+} // namespace ovfx

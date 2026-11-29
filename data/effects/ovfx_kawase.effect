@@ -1,0 +1,248 @@
+// RabbitFX v2 - Multi-Scale Exponential Cinema Glare, Line-Melt Diffusion & Chromatic Film Halation
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d char_tex;        // Optional character alpha mask to keep face/eyes crisp!
+uniform texture2d bloom_tight_tex; // 1/2 mip: tight specular core & line-melt glow
+uniform texture2d bloom_mid_tex;   // 1/4 mip: rich chromatic mid-halo (peach / cyan / gold)
+uniform texture2d bloom_wide_tex;  // 1/16 mip: cinema long-tail veiling glare across frame!
+uniform texture2d diffusion_tex;   // Full-spectrum Black-Pro-Mist anime diffusion
+
+uniform float2 texel_size;
+uniform float  kawase_offset;
+uniform float  has_char_layer;
+
+uniform float  bloom_threshold;
+uniform float  bloom_soft_knee;
+uniform float  bloom_strength;
+uniform float  bloom_wide_veil;
+uniform float  bloom_tint_strength;
+uniform float3 bloom_tint_color;
+
+uniform float  diffusion_strength;
+uniform float  diffusion_softlight;
+uniform float  face_guard_strength;
+
+uniform float  halation_strength;
+uniform float3 halation_color;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float luma_lin(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float karis_weight(float3 c)
+{
+	return 1.0 / (1.0 + luma_lin(max(c, 0.0)));
+}
+
+// Karis-average anti-flicker prefilter + soft-knee HDR highlight extraction
+float4 PSPrefilterBloom(VertData v_in) : TARGET
+{
+	float2 d = texel_size;
+	float3 a = max(image.Sample(linearClamp, v_in.uv + float2(-d.x, -d.y)).rgb, 0.0);
+	float3 b = max(image.Sample(linearClamp, v_in.uv + float2( d.x, -d.y)).rgb, 0.0);
+	float3 c = max(image.Sample(linearClamp, v_in.uv + float2(-d.x,  d.y)).rgb, 0.0);
+	float3 e = max(image.Sample(linearClamp, v_in.uv + float2( d.x,  d.y)).rgb, 0.0);
+
+	float wa = karis_weight(a);
+	float wb = karis_weight(b);
+	float wc = karis_weight(c);
+	float we = karis_weight(e);
+	float3 col = (a * wa + b * wb + c * wc + e * we) / max(wa + wb + wc + we, 1e-4);
+
+	// Balanced perceptual threshold: avoids turning flat pale skin/white hair into a glowing cloud
+	// while still blooming bright speculars, rim highlights and stage/sky light sources!
+	float lin_thresh = bloom_threshold <= 1.0
+		? pow(max(bloom_threshold, 0.0), 1.85)
+		: bloom_threshold;
+	float br = max(max(col.r, col.g), col.b);
+	float knee = max(lin_thresh * bloom_soft_knee * 0.70 + 0.025, 1e-4);
+	float soft = clamp(br - lin_thresh + knee, 0.0, 2.0 * knee);
+	soft = (soft * soft) / (4.0 * knee + 1e-5);
+	float contrib = max(soft, br - lin_thresh) / max(br, 1e-4);
+
+	// Preserve rich saturation in extracted highlights while clamping extreme fireflies
+	float3 out_rgb = min(col * saturate(contrib), 6.0);
+	return float4(out_rgb, 1.0);
+}
+
+// Highlight-biased full-spectrum prefilter for Cinema Anime Diffusion (keeps darks deep, not milky!)
+float4 PSPrefilterDiffusion(VertData v_in) : TARGET
+{
+	float2 d = texel_size;
+	float3 a = max(image.Sample(linearClamp, v_in.uv + float2(-d.x, -d.y)).rgb, 0.0);
+	float3 b = max(image.Sample(linearClamp, v_in.uv + float2( d.x, -d.y)).rgb, 0.0);
+	float3 c = max(image.Sample(linearClamp, v_in.uv + float2(-d.x,  d.y)).rgb, 0.0);
+	float3 e = max(image.Sample(linearClamp, v_in.uv + float2( d.x,  d.y)).rgb, 0.0);
+
+	float3 col = 0.25 * (a + b + c + e);
+	// Subtle dark toe rolloff inside diffusion source so dark shadows NEVER turn milky/grey!
+	float lum = luma_lin(col);
+	float dark_suppress = smoothstep(0.03, 0.28, lum);
+	col = col * (0.25 + 0.75 * dark_suppress);
+	col = col / (1.0 + col * 0.28);
+	return float4(col, 1.0);
+}
+
+float4 PSKawaseDown(VertData v_in) : TARGET
+{
+	float2 hp = texel_size * (0.5 + kawase_offset);
+	float4 sum = image.Sample(linearClamp, v_in.uv) * 4.0;
+	sum += image.Sample(linearClamp, v_in.uv - hp);
+	sum += image.Sample(linearClamp, v_in.uv + hp);
+	sum += image.Sample(linearClamp, v_in.uv + float2(hp.x, -hp.y));
+	sum += image.Sample(linearClamp, v_in.uv - float2(hp.x, -hp.y));
+	return sum * 0.125;
+}
+
+float4 PSKawaseUp(VertData v_in) : TARGET
+{
+	float2 hp = texel_size * (0.5 + kawase_offset);
+	float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+	sum += image.Sample(linearClamp, v_in.uv + float2(-hp.x * 2.0, 0.0));
+	sum += image.Sample(linearClamp, v_in.uv + float2(-hp.x, hp.y)) * 2.0;
+	sum += image.Sample(linearClamp, v_in.uv + float2(0.0, hp.y * 2.0));
+	sum += image.Sample(linearClamp, v_in.uv + float2(hp.x, hp.y)) * 2.0;
+	sum += image.Sample(linearClamp, v_in.uv + float2(hp.x * 2.0, 0.0));
+	sum += image.Sample(linearClamp, v_in.uv + float2(hp.x, -hp.y)) * 2.0;
+	sum += image.Sample(linearClamp, v_in.uv + float2(0.0, -hp.y * 2.0));
+	sum += image.Sample(linearClamp, v_in.uv + float2(-hp.x, -hp.y)) * 2.0;
+	return sum / 12.0;
+}
+
+float3 blend_soft_light(float3 base, float3 blend)
+{
+	float3 b = saturate(base);
+	float3 s = saturate(blend);
+	return (1.0 - 2.0 * s) * b * b + 2.0 * s * b;
+}
+
+float4 PSCombineGlow(VertData v_in) : TARGET
+{
+	float4 src = image.Sample(linearClamp, v_in.uv);
+	float3 col = max(src.rgb, 0.0);
+	float src_lum = luma_lin(col);
+
+	// Character interior protection: keeps VTuber face, eyes, eyelashes & white hair razor-sharp
+	// while letting background lights & outer hair silhouettes bloom with full cinematic radiance!
+	float ch_a = has_char_layer > 0.5 ? saturate(char_tex.Sample(linearClamp, v_in.uv).a) : 0.0;
+	float char_bloom_guard = lerp(1.0, lerp(0.55, 0.22, saturate(face_guard_strength)), ch_a);
+
+	// 1. Multi-Scale Exponential Optical Bloom (highlight-compressed so white hair never fogs out!)
+	if (bloom_strength > 0.001) {
+		float3 tight = max(bloom_tight_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+		float3 mid   = max(bloom_mid_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+		float3 wide  = max(bloom_wide_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+
+		float3 tint_norm = max(bloom_tint_color, 0.02);
+		float tint_peak = max(max(tint_norm.r, tint_norm.g), tint_norm.b);
+		float3 tint_col = tint_norm / max(tint_peak, 0.05);
+		float3 tinted_mid  = lerp(mid,  mid  * (tint_col * 1.85), bloom_tint_strength);
+		float3 tinted_wide = lerp(wide, wide * (tint_col * 1.65), bloom_tint_strength * 0.85);
+
+		float3 glare = (tight * 0.42 + tinted_mid * 0.68 + tinted_wide * (0.58 * bloom_wide_veil)) * bloom_strength * char_bloom_guard;
+		col += glare / (1.0 + col * 1.15);
+	}
+
+	// 2. Cinema Film Halation (intense warm-red or chromatic optical scatter bleeding across contrast edges)
+	if (halation_strength > 0.001) {
+		float3 hal_mid  = max(bloom_mid_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+		float3 hal_wide = max(bloom_wide_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+		float hal_energy = luma_lin(hal_mid) * 0.68 + luma_lin(hal_wide) * 0.52;
+		float edge_accept = saturate(1.10 - src_lum * 0.78);
+		col += halation_color * hal_energy * edge_accept * halation_strength * 1.45 * lerp(1.0, 0.42, ch_a);
+	}
+
+	// 3. Cinema Anime Diffusion (Highlight Line-Melt + Deep Contrast Soft-Light, zero milky face wash!)
+	if (diffusion_strength > 0.001 || diffusion_softlight > 0.001) {
+		float3 diff = max(diffusion_tex.Sample(linearClamp, v_in.uv).rgb, 0.0);
+		float diff_lum = luma_lin(diff);
+
+		float2 center_d = (v_in.uv - float2(0.5, 0.44)) * float2(1.35, 1.0);
+		float radial = saturate(length(center_d) * 2.1);
+		float guard = lerp(1.0, 0.14 + 0.86 * smoothstep(0.16, 0.84, radial), face_guard_strength);
+		guard *= lerp(1.0, lerp(0.65, 0.25, saturate(face_guard_strength)), ch_a);
+
+		if (diffusion_strength > 0.001) {
+			float bright_drive = smoothstep(0.18, 0.70, diff_lum);
+			float3 lighter = max(col, diff * (1.04 + bright_drive * 0.18));
+			float3 screen_v = 1.0 - (1.0 - saturate(col)) * (1.0 - saturate(diff * 0.72));
+			float3 air_veil = lerp(lighter, screen_v, 0.45);
+			col = lerp(col, max(col, air_veil), saturate(diffusion_strength * (0.25 + 0.75 * bright_drive) * 0.78 * guard));
+		}
+
+		if (diffusion_softlight > 0.001) {
+			float3 sl = blend_soft_light(col, diff);
+			float3 hdr_excess = max(col - 1.0, 0.0);
+			col = lerp(col, sl + hdr_excess, saturate(diffusion_softlight * 0.88 * guard));
+		}
+	}
+
+	return float4(max(col, 0.0), src.a);
+}
+
+technique PrefilterBloom
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPrefilterBloom(v_in);
+	}
+}
+
+technique PrefilterDiffusion
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSPrefilterDiffusion(v_in);
+	}
+}
+
+technique KawaseDown
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSKawaseDown(v_in);
+	}
+}
+
+technique KawaseUp
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSKawaseUp(v_in);
+	}
+}
+
+technique CombineGlow
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSCombineGlow(v_in);
+	}
+}

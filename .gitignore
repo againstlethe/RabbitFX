@@ -1,0 +1,13 @@
+.deps/
+build_x64/
+build*/
+dist/
+release/
+presets_commercial/
+*.user
+*.suo
+*.pdb
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db

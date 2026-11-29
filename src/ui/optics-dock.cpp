@@ -1,0 +1,2902 @@
+/*
+ * RabbitFX v4 - 直播桥风自适应全中文 Qt6 动画摄影工作台 + 画面实时吸色
+ * Copyright (C) 2026 RabbitFX Contributors (againstlethe)
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ */
+
+#include "optics-dock.hpp"
+
+#include "../preset/preset-manager.hpp"
+#include "../preset/scene-asset-loader.hpp"
+#include "i18n.hpp"
+#include "preset-studio-dialog.hpp"
+
+#include <obs-frontend-api.h>
+#include <obs-module.h>
+#include <plugin-support.h>
+
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QMetaObject>
+#include <QRegularExpression>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QUrl>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+namespace ovfx {
+
+namespace {
+
+constexpr const char *kDockId = "rabbitfx_workbench_dock";
+OpticsDock *g_dock_instance = nullptr;
+
+// Prevent mouse wheel from accidentally nudging sliders/combos while scrolling the dock;
+// ignoring the wheel event lets the parent QScrollArea scroll smoothly instead.
+class NoWheelSlider : public QSlider {
+public:
+	explicit NoWheelSlider(Qt::Orientation orientation, QWidget *parent = nullptr) : QSlider(orientation, parent)
+	{
+		setFocusPolicy(Qt::ClickFocus);
+	}
+
+protected:
+	void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+class NoWheelComboBox : public QComboBox {
+public:
+	explicit NoWheelComboBox(QWidget *parent = nullptr) : QComboBox(parent) { setFocusPolicy(Qt::ClickFocus); }
+
+protected:
+	void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+class NoWheelDoubleSpinBox : public QDoubleSpinBox {
+public:
+	explicit NoWheelDoubleSpinBox(QWidget *parent = nullptr) : QDoubleSpinBox(parent)
+	{
+		setFocusPolicy(Qt::ClickFocus);
+		setButtonSymbols(QAbstractSpinBox::NoButtons);
+		setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		setKeyboardTracking(false);
+		setFixedHeight(22);
+		setToolTip(LQ("点击可直接输入精确数值并按回车生效", "Click to type an exact value and press Enter"));
+	}
+
+protected:
+	void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
+
+void configure_responsive_combo(QComboBox *cb)
+{
+	cb->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	cb->setMinimumContentsLength(5);
+	cb->setMinimumWidth(0);
+	cb->setFixedHeight(28);
+}
+
+QScrollArea *make_responsive_scroll(QWidget *page)
+{
+	auto *scroll = new QScrollArea();
+	scroll->setWidgetResizable(true);
+	scroll->setFrameShape(QFrame::NoFrame);
+	scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	scroll->setStyleSheet("QScrollArea { background: transparent; border: none; }"
+			      "QScrollArea > QWidget > QWidget { background: transparent; }");
+	scroll->setWidget(page);
+	return scroll;
+}
+
+bool is_managed_source_name(const std::string &name)
+{
+	const std::string prefix(SceneAssetLoader::kNamePrefix);
+	return name.rfind(prefix, 0) == 0;
+}
+
+std::vector<std::string> strip_managed_names(const std::vector<std::string> &names)
+{
+	std::vector<std::string> out;
+	out.reserve(names.size());
+	for (const auto &n : names) {
+		if (!is_managed_source_name(n))
+			out.push_back(n);
+	}
+	return out;
+}
+
+std::unordered_map<std::string, float> strip_managed_blurs(const std::unordered_map<std::string, float> &bmap)
+{
+	std::unordered_map<std::string, float> out;
+	for (const auto &kv : bmap) {
+		if (!is_managed_source_name(kv.first))
+			out.emplace(kv.first, kv.second);
+	}
+	return out;
+}
+
+} // namespace
+
+// =============================================================================
+// OpticsDock
+// =============================================================================
+
+OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
+{
+	setObjectName("ovfxDockRoot");
+	setMinimumWidth(220);
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+	QFont base_font("MiSans");
+	base_font.setStyleHint(QFont::SansSerif);
+	setFont(base_font);
+
+	setStyleSheet(
+		"QWidget#ovfxDockRoot { background: #101218; color: #E2E8F0; "
+		"font-family: 'MiSans', 'MiSans VF', 'MiSans Normal', 'Microsoft YaHei UI', 'Segoe UI Emoji', 'Segoe UI Symbol', sans-serif; }"
+		"QWidget#ovfxDockRoot * { font-family: 'MiSans', 'MiSans VF', 'MiSans Normal', 'Microsoft YaHei UI', 'Segoe UI Emoji', 'Segoe UI Symbol', sans-serif; }"
+		"QLabel { color: #CBD5E1; background: transparent; }"
+		"QLabel#ovfxItemHint { color: #94A3B8; font-size: 10.5px; background: rgba(56, 189, 248, 0.07); "
+		"border-left: 2px solid #38BDF8; border-radius: 3px; padding: 3px 6px; }"
+		"QComboBox { background: #141822; color: #F1F5F9; border: 1px solid #283044; border-radius: 6px; "
+		"padding: 2px 8px; font-size: 12px; }"
+		"QComboBox:hover { border-color: #4F6AF5; }"
+		"QComboBox::drop-down { border: none; width: 18px; }"
+		"QComboBox QAbstractItemView { background: #171B24; color: #F1F5F9; border: 1px solid #334155; "
+		"selection-background-color: #3B5BDB; selection-color: #FFFFFF; outline: none; }"
+		"QLineEdit { background: #141822; color: #E2E8F0; border: 1px solid #283044; border-radius: 6px; "
+		"padding: 3px 8px; font-size: 11.5px; }"
+		"QDoubleSpinBox { background: #11151F; color: #7DD3FC; font-size: 11px; font-weight: bold; "
+		"font-family: Consolas, 'Segoe UI', monospace; padding: 1px 6px; border-radius: 5px; "
+		"border: 1px solid #22293C; min-width: 58px; max-width: 82px; }"
+		"QDoubleSpinBox:hover { border-color: #3B4E73; color: #BAE6FD; }"
+		"QDoubleSpinBox:focus { background: #161C2B; border-color: #38BDF8; color: #FFFFFF; }"
+		"QPushButton { background: #1E2433; color: #E2E8F0; border: 1px solid #2D364B; border-radius: 6px; "
+		"padding: 4px 8px; font-size: 11.5px; }"
+		"QPushButton:hover { background: #262E42; border-color: #4F6AF5; color: #FFFFFF; }"
+		"QPushButton:pressed { background: #191E2B; }"
+		"QPushButton#ovfxPrimaryBtn { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5B7CFA, stop:1 #38BDF8); "
+		"color: #FFFFFF; border: none; font-weight: bold; }"
+		"QPushButton#ovfxPrimaryBtn:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6C8BFF, stop:1 #56CCF2); }"
+		"QPushButton#ovfxStudioBtn { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7C3AED, stop:1 #38BDF8); "
+		"color: #FFFFFF; border: none; font-weight: bold; }"
+		"QPushButton#ovfxStudioBtn:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8B5CF6, stop:1 #56CCF2); }"
+		"QProgressBar#ovfxDlBar { background: #1D2435; border: none; border-radius: 3px; height: 6px; }"
+		"QProgressBar#ovfxDlBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5B7CFA, stop:1 #38BDF8); border-radius: 3px; }"
+		"QPushButton#ovfxAbBtn { background: #1B2130; color: #94A3B8; border: 1px solid #2D364B; border-radius: 6px; "
+		"font-size: 11.5px; font-weight: bold; padding: 0 8px; }"
+		"QPushButton#ovfxAbBtn:hover { border-color: #38BDF8; color: #E2E8F0; }"
+		"QPushButton#ovfxAbBtn:checked { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284C7, stop:1 #38BDF8); "
+		"color: #FFFFFF; border-color: #7DD3FC; }"
+		"QPushButton#ovfxResetBtn { background: #261B24; color: #FDA4AF; border: 1px solid #4C2836; border-radius: 6px; "
+		"font-size: 11.5px; font-weight: bold; padding: 0 7px; }"
+		"QPushButton#ovfxResetBtn:hover { background: #3B202E; border-color: #FB7185; color: #FFFFFF; }"
+		"QPushButton#ovfxUndoBtn { background: #1B2130; color: #CBD5E1; border: 1px solid #2D364B; border-radius: 6px; "
+		"font-size: 11.5px; font-weight: bold; padding: 0 7px; }"
+		"QPushButton#ovfxUndoBtn:hover:enabled { background: #242E44; border-color: #38BDF8; color: #FFFFFF; }"
+		"QPushButton#ovfxUndoBtn:disabled { background: #141822; color: #475569; border-color: #1E2433; }"
+		"QPushButton#ovfxLangBtn { background: #1B2233; color: #7DD3FC; border: 1px solid #2F3C59; border-radius: 9px; "
+		"font-size: 10px; font-weight: bold; padding: 0 7px; }"
+		"QPushButton#ovfxLangBtn:hover { background: rgba(56, 189, 248, 0.22); border-color: #38BDF8; color: #FFFFFF; }"
+		"QPushButton#ovfxMagicBtn { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:0.5 #3B82F6, stop:1 #06B6D4); "
+		"color: #FFFFFF; border: 1px solid rgba(125, 211, 252, 0.45); border-radius: 7px; "
+		"font-size: 12px; font-weight: bold; padding: 0 10px; }"
+		"QPushButton#ovfxMagicBtn:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7477FF, stop:0.5 #5294FF, stop:1 #22D3EE); }"
+		"QPushButton#ovfxMagicBtn:pressed { background: #4F46E5; }"
+		"QPushButton#ovfxTagChar { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 1px 6px; }"
+		"QPushButton#ovfxTagChar:hover { border-color: #5B7CFA; color: #E2E8F0; }"
+		"QPushButton#ovfxTagChar:checked { background: rgba(91, 124, 250, 0.28); color: #C7D2FE; border-color: #5B7CFA; font-weight: bold; }"
+		"QPushButton#ovfxTagUi { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 1px 6px; }"
+		"QPushButton#ovfxTagUi:hover { border-color: #38BDF8; color: #E2E8F0; }"
+		"QPushButton#ovfxTagUi:checked { background: rgba(56, 189, 248, 0.24); color: #BAE6FD; border-color: #38BDF8; font-weight: bold; }"
+		"QPushButton#ovfxTagBlur { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 1px 6px; }"
+		"QPushButton#ovfxTagBlur:hover { border-color: #F59E0B; color: #E2E8F0; }"
+		"QPushButton#ovfxTagBlur:checked { background: rgba(245, 158, 11, 0.24); color: #FDE68A; border-color: #F59E0B; font-weight: bold; }"
+		"QSlider::groove:horizontal { height: 4px; background: #252C3E; border-radius: 2px; }"
+		"QSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5B7CFA, stop:1 #38BDF8); "
+		"border-radius: 2px; }"
+		"QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; "
+		"background: #F8FAFC; border: 2px solid #38BDF8; }"
+		"QSlider::handle:horizontal:hover { background: #FFFFFF; border-color: #7DD3FC; }"
+		"QListWidget { background: #131720; color: #E2E8F0; border: 1px solid #262E42; border-radius: 7px; padding: 3px; }"
+		"QListWidget::item { padding: 5px 6px; border-radius: 5px; }"
+		"QListWidget::item:hover { background: #1D2434; }"
+		"QListWidget::item:selected { background: rgba(91, 124, 250, 0.25); color: #FFFFFF; }"
+		"QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }"
+		"QScrollBar::handle:vertical { background: #2E374C; border-radius: 3px; min-height: 24px; }"
+		"QScrollBar::handle:vertical:hover { background: #4B5B7D; }"
+		"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+		"QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }");
+
+	root_layout_ = new QVBoxLayout(this);
+	root_layout_->setContentsMargins(0, 0, 0, 0);
+	root_layout_->setSpacing(0);
+	buildUi();
+
+	undo_commit_timer_ = new QTimer(this);
+	undo_commit_timer_->setSingleShot(true);
+	undo_commit_timer_->setInterval(400);
+	connect(undo_commit_timer_, &QTimer::timeout, this, &OpticsDock::flushPendingUndo);
+
+	auto *undo_sc = new QShortcut(QKeySequence::Undo, this);
+	undo_sc->setContext(Qt::WidgetWithChildrenShortcut);
+	connect(undo_sc, &QShortcut::activated, this, &OpticsDock::onUndoClicked);
+
+	auto *redo_sc = new QShortcut(QKeySequence::Redo, this);
+	redo_sc->setContext(Qt::WidgetWithChildrenShortcut);
+	connect(redo_sc, &QShortcut::activated, this, &OpticsDock::onRedoClicked);
+
+	AnimeFilter::set_registry_changed_callback([]() {
+		if (g_dock_instance) {
+			QMetaObject::invokeMethod(g_dock_instance, "refreshInstances", Qt::QueuedConnection);
+		}
+	});
+
+	persist_timer_ = new QTimer(this);
+	persist_timer_->setSingleShot(true);
+	persist_timer_->setInterval(250);
+	connect(persist_timer_, &QTimer::timeout, this, &OpticsDock::flushPendingPersist);
+
+	telemetry_timer_ = new QTimer(this);
+	connect(telemetry_timer_, &QTimer::timeout, this, &OpticsDock::updateTelemetry);
+	telemetry_timer_->start(750);
+
+	refreshPresets();
+	refreshInstances();
+	applyResponsiveLayout(width() > 0 ? width() : 320);
+}
+
+OpticsDock::~OpticsDock()
+{
+	flushPendingPersist();
+	asset_downloader_.cancel();
+	AnimeFilter::set_registry_changed_callback(nullptr);
+	if (g_dock_instance == this)
+		g_dock_instance = nullptr;
+}
+
+void OpticsDock::register_dock()
+{
+	if (g_dock_instance)
+		return;
+	g_dock_instance = new OpticsDock();
+	if (!obs_frontend_add_dock_by_id(kDockId, obs_module_text("DockTitle"), g_dock_instance)) {
+		obs_log(LOG_WARNING, "Failed to register RabbitFX dock via obs_frontend_add_dock_by_id.");
+		delete g_dock_instance;
+		g_dock_instance = nullptr;
+	}
+}
+
+void OpticsDock::unregister_dock()
+{
+	if (g_dock_instance) {
+		obs_frontend_remove_dock(kDockId);
+		g_dock_instance = nullptr;
+	}
+}
+
+void OpticsDock::show_dock()
+{
+	if (!g_dock_instance)
+		return;
+	QMetaObject::invokeMethod(
+		g_dock_instance,
+		[]() {
+			if (!g_dock_instance)
+				return;
+			QWidget *top = g_dock_instance->parentWidget();
+			if (top) {
+				top->show();
+				top->raise();
+				top->activateWindow();
+			} else {
+				g_dock_instance->show();
+			}
+			g_dock_instance->refreshInstances();
+		},
+		Qt::QueuedConnection);
+}
+
+void show_workbench_dock()
+{
+	OpticsDock::show_dock();
+}
+
+void OpticsDock::resizeEvent(QResizeEvent *event)
+{
+	QWidget::resizeEvent(event);
+	applyResponsiveLayout(event->size().width());
+}
+
+void OpticsDock::applyResponsiveLayout(int w)
+{
+	const int target_cols = (w >= 420) ? 2 : 1;
+	if (target_cols != current_preset_cols_) {
+		current_preset_cols_ = target_cols;
+		rebuildPresetCardGrid(target_cols);
+	}
+
+	const int compact_actions = (w < 310) ? 1 : 0;
+	if (compact_actions != current_compact_actions_) {
+		current_compact_actions_ = compact_actions;
+		rebuildPresetActionBar(compact_actions == 1);
+	}
+
+	const int rig_vertical = (w < 355) ? 1 : 0;
+	if (rig_layout_ && rig_vertical != current_rig_vertical_) {
+		current_rig_vertical_ = rig_vertical;
+		rig_layout_->setDirection(rig_vertical ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+		if (light_dial_) {
+			rig_layout_->setAlignment(light_dial_, rig_vertical ? Qt::AlignHCenter : Qt::AlignVCenter);
+		}
+	}
+}
+
+void OpticsDock::buildUi()
+{
+	ui_container_ = new QWidget(this);
+	ui_container_->setStyleSheet("background: transparent;");
+	root_layout_->addWidget(ui_container_);
+
+	auto *root = new QVBoxLayout(ui_container_);
+	root->setContentsMargins(8, 8, 8, 8);
+	root->setSpacing(8);
+
+	// --- 顶部控制头卡片 ---
+	auto *hdr_card = new StudioCard();
+	auto *hlay = hdr_card->bodyLayout();
+	hlay->setContentsMargins(10, 9, 10, 9);
+	hlay->setSpacing(7);
+
+	// 第 1 行：品牌标识 + 运行状态胶囊 + 性能耗时 + 中/EN 切换
+	auto *brand_row = new QHBoxLayout();
+	brand_row->setSpacing(6);
+
+	auto *brand_icon = new QLabel();
+	brand_icon->setFixedSize(20, 20);
+	brand_icon->setScaledContents(true);
+	if (char *icon_path = obs_module_file("icon.png")) {
+		QPixmap pm(QString::fromUtf8(icon_path));
+		bfree(icon_path);
+		if (!pm.isNull()) {
+			brand_icon->setPixmap(pm.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+		}
+	}
+	if (brand_icon->pixmap().isNull()) {
+		brand_icon->setFixedSize(8, 8);
+		brand_icon->setStyleSheet(
+			"border-radius: 4px; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #80DFE3, stop:1 #F16097);");
+	}
+
+	status_pill_ = new QLabel(LQ("未绑定滤镜", "No Filter"));
+	status_pill_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+	status_pill_->setStyleSheet(
+		"QLabel { padding: 2px 8px; border-radius: 9px; background: #232A3B; color: #CBD5E1; font-size: 11px; }");
+
+	telemetry_label_ = new QLabel("-- ms");
+	telemetry_label_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+	telemetry_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	telemetry_label_->setStyleSheet(
+		"QLabel { color: #7DD3FC; font-size: 10.5px; font-family: Consolas, 'Segoe UI', monospace; }");
+
+	lang_btn_ = new QPushButton(is_en() ? QString::fromUtf8("中文") : QStringLiteral("EN"));
+	lang_btn_->setObjectName("ovfxLangBtn");
+	lang_btn_->setFixedHeight(20);
+	lang_btn_->setCursor(Qt::PointingHandCursor);
+	lang_btn_->setToolTip(LQ("Switch UI language to English", "切换界面语言为简体中文"));
+	connect(lang_btn_, &QPushButton::clicked, this, &OpticsDock::onToggleLanguageClicked);
+
+	brand_row->addWidget(brand_icon);
+	brand_row->addWidget(status_pill_);
+	brand_row->addWidget(telemetry_label_, 1);
+	brand_row->addWidget(lang_btn_);
+	hlay->addLayout(brand_row);
+
+	// 第 2 行：目标滤镜实例选择 + 刷新
+	auto *inst_row = new QHBoxLayout();
+	inst_row->setSpacing(5);
+
+	instance_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(instance_combo_);
+
+	auto *refresh_btn = new QPushButton(LQ("刷新", "Scan"));
+	refresh_btn->setFixedSize(is_en() ? 50 : 44, 28);
+	refresh_btn->setCursor(Qt::PointingHandCursor);
+	refresh_btn->setToolTip(LQ("重新检测已添加本滤镜的 OBS 场景", "Rescan OBS scenes with RabbitFX attached"));
+
+	inst_row->addWidget(instance_combo_, 1);
+	inst_row->addWidget(refresh_btn);
+	hlay->addLayout(inst_row);
+
+	// 第 3 行：全局快捷操作条（撤销 / A/B对比 / 一键重置）
+	auto *act_row = new QHBoxLayout();
+	act_row->setSpacing(5);
+
+	undo_btn_ = new QPushButton(LQ("↶ 撤销", "↶ Undo"));
+	undo_btn_->setObjectName("ovfxUndoBtn");
+	undo_btn_->setFixedHeight(26);
+	undo_btn_->setMinimumWidth(0);
+	undo_btn_->setEnabled(false);
+	undo_btn_->setCursor(Qt::PointingHandCursor);
+	undo_btn_->setToolTip(LQ("退回上一步操作（快捷键 Ctrl+Z）", "Undo last change (Ctrl+Z)"));
+
+	ab_toggle_btn_ = new QPushButton(LQ("◐ 对比", "◐ A/B"));
+	ab_toggle_btn_->setObjectName("ovfxAbBtn");
+	ab_toggle_btn_->setCheckable(true);
+	ab_toggle_btn_->setFixedHeight(26);
+	ab_toggle_btn_->setMinimumWidth(0);
+	ab_toggle_btn_->setCursor(Qt::PointingHandCursor);
+	ab_toggle_btn_->setToolTip(LQ("左右分屏对比原画和加完滤镜后的效果", "Split-screen compare original vs graded"));
+
+	auto *top_reset_btn = new QPushButton(LQ("↺ 重置", "↺ Reset"));
+	top_reset_btn->setObjectName("ovfxResetBtn");
+	top_reset_btn->setFixedHeight(26);
+	top_reset_btn->setMinimumWidth(0);
+	top_reset_btn->setCursor(Qt::PointingHandCursor);
+	top_reset_btn->setToolTip(LQ("一键清空所有特效和模糊，立刻回到干净原画（误点可点撤销）",
+				     "Clear all effects & blur back to original (undoable)"));
+
+	act_row->addWidget(undo_btn_, 1);
+	act_row->addWidget(ab_toggle_btn_, 1);
+	act_row->addWidget(top_reset_btn, 1);
+	hlay->addLayout(act_row);
+
+	connect(refresh_btn, &QPushButton::clicked, this, &OpticsDock::refreshInstances);
+	connect(undo_btn_, &QPushButton::clicked, this, &OpticsDock::onUndoClicked);
+	connect(top_reset_btn, &QPushButton::clicked, this, &OpticsDock::onResetAllToClean);
+	connect(instance_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_)
+			return;
+		active_handle_ = idx >= 0 ? reinterpret_cast<void *>(instance_combo_->itemData(idx).value<quintptr>())
+					  : nullptr;
+		clearUndoHistory();
+		loadSelectedInstanceToUi();
+	});
+	connect(ab_toggle_btn_, &QPushButton::toggled, this, [this](bool checked) {
+		ab_slider_bar_->setVisible(checked);
+		if (syncing_ui_)
+			return;
+		working_params_.ab_compare_enabled = checked;
+		pushUiParamsToFilter(false, true);
+	});
+
+	// 折叠式 A/B 分割线微调条
+	ab_slider_bar_ = new QWidget();
+	ab_slider_bar_->setStyleSheet("background: transparent;");
+	auto *ab_lay = new QVBoxLayout(ab_slider_bar_);
+	ab_lay->setContentsMargins(0, 2, 0, 0);
+	ab_lay->setSpacing(2);
+	addFloatSlider(
+		ab_lay, LQ("◐ 对比分割线", "◐ Split Line"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.ab_split_pos; },
+		[](FxParams &p, float v) { p.ab_split_pos = v; },
+		LQ("左右拖动这条线，一边看原图，一边看成片", "Drag left/right to compare original vs graded"));
+	ab_slider_bar_->setVisible(false);
+	hlay->addWidget(ab_slider_bar_);
+
+	root->addWidget(hdr_card);
+
+	// --- 分段胶囊导航栏 ---
+	nav_bar_ = new SegmentedNavBar({LQ("⚡ 一键出片", "⚡ Quick"), LQ("🎛️ 精细调光", "🎛️ Studio"),
+					LQ("📑 图层设置", "📑 Layers")});
+	root->addWidget(nav_bar_);
+
+	pages_stack_ = new QStackedWidget();
+	pages_stack_->setStyleSheet("background: transparent;");
+	pages_stack_->addWidget(buildQuickTab());
+	pages_stack_->addWidget(buildFineTuneTab());
+	pages_stack_->addWidget(buildLayersAndSettingsTab());
+	root->addWidget(pages_stack_, 1);
+
+	connect(nav_bar_, &SegmentedNavBar::currentChanged, pages_stack_, &QStackedWidget::setCurrentIndex);
+}
+
+void OpticsDock::onToggleLanguageClicked()
+{
+	const int saved_tab = nav_bar_ ? nav_bar_->currentIndex() : 0;
+	void *saved_handle = active_handle_;
+	FxParams saved_params = working_params_;
+
+	set_ui_lang(is_en() ? UiLang::ZhCN : UiLang::EnUS, true);
+
+	float_rows_.clear();
+	bool_rows_.clear();
+	color_rows_.clear();
+	layer_rows_.clear();
+	preset_cards_.clear();
+	rig_layout_ = nullptr;
+	light_dial_ = nullptr;
+	lut_path_edit_ = nullptr;
+	quality_combo_ = nullptr;
+	preset_grid_ = nullptr;
+	preset_actions_grid_ = nullptr;
+	layer_cards_layout_ = nullptr;
+	current_preset_cols_ = -1;
+	current_compact_actions_ = -1;
+	current_rig_vertical_ = -1;
+	last_status_mode_ = -1;
+	last_telemetry_text_.clear();
+
+	if (ui_container_) {
+		root_layout_->removeWidget(ui_container_);
+		delete ui_container_;
+		ui_container_ = nullptr;
+	}
+
+	buildUi();
+	if (auto *top = parentWidget()) {
+		top->setWindowTitle(LQ("RabbitFX 摄影工作台", "RabbitFX Workbench"));
+	}
+	if (nav_bar_) {
+		nav_bar_->setCurrentIndex(saved_tab);
+		pages_stack_->setCurrentIndex(saved_tab);
+	}
+
+	active_handle_ = saved_handle;
+	working_params_ = saved_params;
+	PresetManager::instance().reload();
+	refreshPresets();
+	refreshInstances();
+	updateUndoButtonState();
+	applyResponsiveLayout(width());
+}
+
+// =============================================================================
+// Tab 1: 一键出片（选角色 -> 选预设卡片 -> 画面吸色 + 6 大滑杆）
+// =============================================================================
+QWidget *OpticsDock::buildQuickTab()
+{
+	auto *page = new QWidget();
+	auto *lay = new QVBoxLayout(page);
+	lay->setContentsMargins(0, 2, 2, 10);
+	lay->setSpacing(8);
+
+	// --- 卡片 1：快速绑定角色皮套源 ---
+	auto *card1 = new StudioCard(
+		LQ("👤 绑定角色", "👤 Character"),
+		LQ("先选你的皮套或摄像头源，它下面的图层自动算背景、上面的自动算前景，光影和虚化互不打架。",
+		   "Pick your VTuber avatar or camera source. Layers below become BG, layers above become FG automatically."));
+	auto *c1 = card1->bodyLayout();
+
+	auto *s1_row = new QHBoxLayout();
+	s1_row->setSpacing(5);
+	quick_char_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(quick_char_combo_);
+	quick_char_combo_->setToolTip(LQ("选中你的皮套源；有多个角色或要豁免弹幕请切到「图层设置」",
+					 "Select your avatar source; use the Layers tab for multi-character or chat bypass"));
+
+	auto *rescan_btn = new QPushButton(LQ("重扫", "Scan"));
+	rescan_btn->setFixedSize(is_en() ? 50 : 44, 28);
+	rescan_btn->setCursor(Qt::PointingHandCursor);
+	s1_row->addWidget(quick_char_combo_, 1);
+	s1_row->addWidget(rescan_btn);
+	c1->addLayout(s1_row);
+
+	auto_adapt_btn_ = new QPushButton(LQ("✨ 智能一键打光", "✨ Smart Auto-Match"));
+	auto_adapt_btn_->setObjectName("ovfxMagicBtn");
+	auto_adapt_btn_->setFixedHeight(32);
+	auto_adapt_btn_->setMinimumWidth(0);
+	auto_adapt_btn_->setCursor(Qt::PointingHandCursor);
+	auto_adapt_btn_->setToolTip(LQ("自动看懂当前背景颜色和人物明暗，一键调出通透融图、不发灰的电影打光（支持撤销）",
+				       "Analyzes live BG light & avatar exposure to auto-tune crisp anime integration (undoable)"));
+	c1->addWidget(auto_adapt_btn_);
+
+	auto_adapt_hint_ = new QLabel();
+	auto_adapt_hint_->setWordWrap(true);
+	auto_adapt_hint_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	auto_adapt_hint_->setStyleSheet("color: #7DD3FC; font-size: 11px; background: transparent;");
+	auto_adapt_hint_->setVisible(false);
+	c1->addWidget(auto_adapt_hint_);
+
+	lay->addWidget(card1);
+
+	connect(rescan_btn, &QPushButton::clicked, this, &OpticsDock::refreshSceneItems);
+	connect(auto_adapt_btn_, &QPushButton::clicked, this, &OpticsDock::onAutoAdaptClicked);
+	connect(quick_char_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		&OpticsDock::onQuickCharComboChanged);
+
+	// --- 卡片 2：影调与多图层场景预设画廊 ---
+	auto *card2 = new StudioCard(
+		LQ("🎬 场景预设", "🎬 Presets"),
+		LQ("点一下卡片秒换整套氛围；带 ☁ 标志的预设会自动下载并摆好背景和前景，绝不碰你的皮套。",
+		   "Click a card to switch looks instantly. Cards with ☁ auto-fetch & arrange BG/FG layers without touching your avatar."));
+	auto *c2 = card2->bodyLayout();
+
+	auto *pack_row = new QHBoxLayout();
+	pack_row->setSpacing(5);
+	pack_filter_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(pack_filter_combo_);
+	auto *reload_btn = new QPushButton(LQ("重载", "Reload"));
+	reload_btn->setFixedSize(is_en() ? 54 : 44, 28);
+	reload_btn->setCursor(Qt::PointingHandCursor);
+	pack_row->addWidget(pack_filter_combo_, 1);
+	pack_row->addWidget(reload_btn);
+	c2->addLayout(pack_row);
+
+	// 云端多图层自动载入开关 + 一键清理预设插入图层
+	auto *asset_opt_row = new QHBoxLayout();
+	asset_opt_row->setContentsMargins(0, 1, 0, 1);
+	asset_opt_row->setSpacing(6);
+	auto *asset_opt_lbl = new QLabel(LQ("☁ 自动拉取背景/前景", "☁ Auto-Load BG/FG"));
+	asset_opt_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	asset_opt_lbl->setStyleSheet("color: #94A3B8; font-size: 11px; background: transparent;");
+	asset_opt_lbl->setToolTip(LQ("打开后，点带 ☁ 的预设会自动从云端下载背景/前景并按顺序放进 OBS",
+				     "When enabled, ☁ presets auto-download & place BG/FG layers in OBS"));
+
+	auto_load_assets_toggle_ = new PillToggleSwitch();
+	auto_load_assets_toggle_->setChecked(true);
+	auto_load_assets_toggle_->setToolTip(asset_opt_lbl->toolTip());
+
+	clear_layers_btn_ = new QPushButton(LQ("清图层", "Clear"));
+	clear_layers_btn_->setFixedHeight(22);
+	clear_layers_btn_->setCursor(Qt::PointingHandCursor);
+	clear_layers_btn_->setStyleSheet(
+		"QPushButton { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 0 7px; }"
+		"QPushButton:hover { border-color: #FB7185; color: #FDA4AF; }");
+	clear_layers_btn_->setToolTip(LQ("一键移除由场景预设自动创建的 [OVFX] 图层，绝不改动你自己的皮套与源",
+					 "Remove auto-created [OVFX] preset layers without touching your own sources"));
+
+	asset_opt_row->addWidget(asset_opt_lbl, 1);
+	asset_opt_row->addWidget(auto_load_assets_toggle_);
+	asset_opt_row->addWidget(clear_layers_btn_);
+	c2->addLayout(asset_opt_row);
+
+	connect(clear_layers_btn_, &QPushButton::clicked, this, &OpticsDock::onClearManagedLayersClicked);
+	connect(reload_btn, &QPushButton::clicked, this, [this]() {
+		PresetManager::instance().reload();
+		refreshPresets();
+	});
+	connect(pack_filter_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+		[this](int) { refreshPresets(); });
+
+	preset_grid_host_ = new QWidget();
+	preset_grid_host_->setStyleSheet("background: transparent;");
+	preset_grid_ = new QGridLayout(preset_grid_host_);
+	preset_grid_->setContentsMargins(0, 2, 0, 2);
+	preset_grid_->setSpacing(6);
+	c2->addWidget(preset_grid_host_);
+
+	// S3 云端素材拉取进度条（空闲时隐藏）
+	auto *dl_frame = new QFrame();
+	dl_frame->setObjectName("ovfxDlBox");
+	dl_frame->setStyleSheet(
+		"QFrame#ovfxDlBox { background: #131A29; border: 1px solid #2A3B5C; border-radius: 7px; }");
+	auto *dl_lay = new QVBoxLayout(dl_frame);
+	dl_lay->setContentsMargins(8, 6, 8, 6);
+	dl_lay->setSpacing(4);
+	auto *dl_top = new QHBoxLayout();
+	dl_top->setSpacing(6);
+	dl_status_label_ = new QLabel(LQ("正在连接 S3 云端素材...", "Connecting to cloud assets..."));
+	dl_status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	dl_status_label_->setStyleSheet("color: #7DD3FC; font-size: 11px; background: transparent;");
+	auto *dl_cancel_btn = new QPushButton(LQ("取消", "Stop"));
+	dl_cancel_btn->setFixedSize(40, 20);
+	dl_cancel_btn->setCursor(Qt::PointingHandCursor);
+	dl_cancel_btn->setStyleSheet(
+		"QPushButton { background: #261B24; color: #FDA4AF; border: 1px solid #4C2836; border-radius: 4px; "
+		"font-size: 10px; padding: 0; }"
+		"QPushButton:hover { background: #3B202E; color: #FFFFFF; }");
+	dl_top->addWidget(dl_status_label_, 1);
+	dl_top->addWidget(dl_cancel_btn);
+	dl_progress_bar_ = new QProgressBar();
+	dl_progress_bar_->setObjectName("ovfxDlBar");
+	dl_progress_bar_->setRange(0, 100);
+	dl_progress_bar_->setValue(0);
+	dl_progress_bar_->setTextVisible(false);
+	dl_progress_bar_->setFixedHeight(6);
+	dl_lay->addLayout(dl_top);
+	dl_lay->addWidget(dl_progress_bar_);
+	dl_frame->setVisible(false);
+	dl_progress_box_ = dl_frame;
+	c2->addWidget(dl_progress_box_);
+
+	connect(dl_cancel_btn, &QPushButton::clicked, this, [this]() {
+		++asset_req_gen_;
+		asset_downloader_.cancel();
+		if (dl_progress_box_)
+			dl_progress_box_->setVisible(false);
+		if (preset_desc_label_) {
+			preset_desc_label_->setText(LQ("已取消云端素材下载（当前光影参数已生效）。",
+						       "Cloud download cancelled (lighting parameters remain active)."));
+			preset_desc_label_->setVisible(true);
+		}
+	});
+
+	preset_desc_label_ = new QLabel();
+	preset_desc_label_->setWordWrap(true);
+	preset_desc_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	preset_desc_label_->setStyleSheet("color: #8B95AB; font-size: 11px;");
+	preset_desc_label_->setVisible(false);
+	c2->addWidget(preset_desc_label_);
+
+	// 响应式按钮区
+	auto *act_host = new QWidget();
+	act_host->setStyleSheet("background: transparent;");
+	preset_actions_grid_ = new QGridLayout(act_host);
+	preset_actions_grid_->setContentsMargins(0, 2, 0, 0);
+	preset_actions_grid_->setSpacing(5);
+
+	import_btn_ = new QPushButton(LQ("导入预设包", "Import Pack"));
+	import_btn_->setObjectName("ovfxPrimaryBtn");
+	import_btn_->setFixedHeight(28);
+	import_btn_->setMinimumWidth(0);
+	import_btn_->setCursor(Qt::PointingHandCursor);
+
+	studio_btn_ = new QPushButton(LQ("制作多图层场景", "Scene Studio"));
+	studio_btn_->setObjectName("ovfxStudioBtn");
+	studio_btn_->setFixedHeight(28);
+	studio_btn_->setMinimumWidth(0);
+	studio_btn_->setCursor(Qt::PointingHandCursor);
+	studio_btn_->setToolTip(LQ("打开可视化多图层制作器：自由添加任意多层背景/前景 S3 链接，打包一键交付的 .ovfxpreset",
+				   "Visual multi-layer creator: attach BG/FG S3/CDN links and export a 1-click .ovfxpreset"));
+
+	save_btn_ = new QPushButton(LQ("保存", "Save"));
+	save_btn_->setFixedHeight(28);
+	save_btn_->setMinimumWidth(0);
+	save_btn_->setCursor(Qt::PointingHandCursor);
+
+	export_btn_ = new QPushButton(LQ("导出", "Export"));
+	export_btn_->setFixedHeight(28);
+	export_btn_->setMinimumWidth(0);
+	export_btn_->setCursor(Qt::PointingHandCursor);
+
+	folder_btn_ = new QPushButton(LQ("目录", "Folder"));
+	folder_btn_->setFixedHeight(28);
+	folder_btn_->setMinimumWidth(0);
+	folder_btn_->setCursor(Qt::PointingHandCursor);
+
+	c2->addWidget(act_host);
+	lay->addWidget(card2);
+
+	connect(import_btn_, &QPushButton::clicked, this, &OpticsDock::onImportPresetClicked);
+	connect(studio_btn_, &QPushButton::clicked, this, &OpticsDock::onOpenPresetStudioClicked);
+	connect(save_btn_, &QPushButton::clicked, this, &OpticsDock::onSavePresetClicked);
+	connect(export_btn_, &QPushButton::clicked, this, &OpticsDock::onExportPresetClicked);
+	connect(folder_btn_, &QPushButton::clicked, this, []() {
+		QDesktopServices::openUrl(
+			QUrl::fromLocalFile(QString::fromStdString(PresetManager::instance().user_presets_dir())));
+	});
+
+	// --- 卡片 3：画面吸色打光 + 6 大核心滑杆 ---
+	auto *card3 = new StudioCard(
+		LQ("🎨 快捷微调", "🎨 Quick Controls"),
+		LQ("小白最常用的几个旋钮：先点「吸色」从背景取主光和暗部颜色，再调亮度和虚化就够了。",
+		   "Essential controls: pick Key Light & Shadow colors from your background, then balance brightness & blur."));
+	auto *c3 = card3->bodyLayout();
+
+	addColorRow(
+		c3, LQ("☀️ 主光颜色", "☀️ Key Light Color"), [](const FxParams &p) { return p.light_color; },
+		[](FxParams &p, const Color3 &c) { p.light_color = c; },
+		LQ("点「吸色」吸一下背景最亮的灯光或天空，人物轮廓光会马上跟着变色",
+		   "Pick the brightest light or sky in your background to match rim lighting"));
+	addColorRow(
+		c3, LQ("🌑 暗部阴影色", "🌑 Shadow Tint"), [](const FxParams &p) { return p.shadow_color; },
+		[](FxParams &p, const Color3 &c) { p.shadow_color = c; },
+		LQ("点「吸色」吸一下背景最暗的地方，人物暗面就会融进背景不再像贴纸",
+		   "Pick a dark area of your background so character shadows blend naturally"));
+
+	auto *sep = new QFrame();
+	sep->setFixedHeight(1);
+	sep->setStyleSheet("background: #252B3B; border: none;");
+	c3->addWidget(sep);
+
+	addFloatSlider(
+		c3, LQ("🎚️ 滤镜总强度", "🎚️ Master Strength"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.master_strength; },
+		[](FxParams &p, float v) { p.master_strength = v; },
+		LQ("嫌整体效果太重就往左拉，拉到 0 就是完全原画", "Dial down overall intensity; 0 = untouched original"));
+	addFloatSlider(
+		c3, LQ("👤 人物亮度", "👤 Character Exposure"), -2.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.char_exposure; },
+		[](FxParams &p, float v) { p.char_exposure = v; },
+		LQ("单独调皮套亮暗：觉得人物太亮刺眼就往左拉暗", "Adjust character brightness independently"), " EV");
+	addFloatSlider(
+		c3, LQ("🖼️ 背景亮度", "🖼️ Background Exposure"), -2.5f, 1.0f, 2,
+		[](const FxParams &p) { return p.bg_exposure; },
+		[](FxParams &p, float v) { p.bg_exposure = v; },
+		LQ("单独压暗背景，让观众视线一眼聚焦到主角身上", "Dim the background to make the character pop"), " EV");
+	addFloatSlider(
+		c3, LQ("◎ 背景光圈模糊", "◎ BG Aperture Blur"), 0.0f, 36.0f, 1,
+		[](const FxParams &p) { return p.bg_blur_radius; },
+		[](FxParams &p, float v) { p.bg_blur_radius = v; },
+		LQ("把背景柔和虚化成大光圈相机景深，人物保持 100% 清晰",
+		   "Smooth circular iris lens blur on background while character stays razor sharp"));
+	addFloatSlider(
+		c3, LQ("✨ 人物融图度", "✨ Integration Mix"), 0.0f, 1.8f, 2,
+		[](const FxParams &p) { return p.integration_mix; },
+		[](FxParams &p, float v) { p.integration_mix = v; },
+		LQ("一键增强或减弱发丝逆光、边缘包光和身后投影",
+		   "Master multiplier for rim light, light wrap, and cast shadow"));
+	addFloatSlider(
+		c3, LQ("🌫️ 柔和氛围感", "🌫️ Atmosphere Mix"), 0.0f, 1.8f, 2,
+		[](const FxParams &p) { return p.atmosphere_mix; },
+		[](FxParams &p, float v) { p.atmosphere_mix = v; },
+		LQ("一键增强或减弱画面柔光、发光光晕和漂浮微尘",
+		   "Master multiplier for bloom, anime diffusion, rays, and dust"));
+
+	auto *rst_row = new QHBoxLayout();
+	rst_row->setSpacing(5);
+	auto *reset_preset_btn = new QPushButton(LQ("↺ 还原预设", "↺ Restore Preset"));
+	reset_preset_btn->setFixedHeight(28);
+	reset_preset_btn->setMinimumWidth(0);
+	reset_preset_btn->setCursor(Qt::PointingHandCursor);
+	auto *reset_clean_btn = new QPushButton(LQ("🧹 清零原画", "🧹 Reset Clean"));
+	reset_clean_btn->setObjectName("ovfxResetBtn");
+	reset_clean_btn->setFixedHeight(28);
+	reset_clean_btn->setMinimumWidth(0);
+	reset_clean_btn->setCursor(Qt::PointingHandCursor);
+	rst_row->addWidget(reset_preset_btn, 1);
+	rst_row->addWidget(reset_clean_btn, 1);
+	c3->addLayout(rst_row);
+	connect(reset_preset_btn, &QPushButton::clicked, this, &OpticsDock::onResetCurrentPreset);
+	connect(reset_clean_btn, &QPushButton::clicked, this, &OpticsDock::onResetAllToClean);
+
+	lay->addWidget(card3);
+	lay->addStretch(1);
+
+	return make_responsive_scroll(page);
+}
+
+// =============================================================================
+// Tab 2: 精细调光（响应式主光源方向盘 + 7 个简短图标折叠卡片）
+// =============================================================================
+QWidget *OpticsDock::buildFineTuneTab()
+{
+	auto *content = new QWidget();
+	auto *lay = new QVBoxLayout(content);
+	lay->setContentsMargins(0, 2, 2, 12);
+	lay->setSpacing(8);
+
+	// --- 全局主光源方向盘卡片 ---
+	auto *rig_card = new StudioCard(
+		LQ("☀️ 主光源", "☀️ Master Key Light"),
+		LQ("拖动圆盘里的小太阳，全画面的发丝逆光、人物阴影和投影方向都会跟着实时转动。",
+		   "Drag the sun handle on the dial to rotate rim light, character shading, cast shadow, and god rays together."));
+	auto *rig_host = new QWidget();
+	rig_host->setStyleSheet("background: transparent;");
+	rig_layout_ = new QBoxLayout(QBoxLayout::LeftToRight, rig_host);
+	rig_layout_->setContentsMargins(0, 2, 0, 0);
+	rig_layout_->setSpacing(10);
+
+	light_dial_ = new LightDialWidget();
+	light_dial_->setFixedSize(124, 124);
+	rig_layout_->addWidget(light_dial_, 0, Qt::AlignVCenter);
+
+	auto *rig_right = new QWidget();
+	rig_right->setStyleSheet("background: transparent;");
+	auto *rig_rlay = new QVBoxLayout(rig_right);
+	rig_rlay->setContentsMargins(0, 0, 0, 0);
+	rig_rlay->setSpacing(6);
+	addColorRow(
+		rig_rlay, LQ("☀️ 主光色", "☀️ Key Color"), [](const FxParams &p) { return p.light_color; },
+		[](FxParams &p, const Color3 &c) { p.light_color = c; },
+		LQ("暖阳、冷月或霓虹主灯色，点吸色直接从背景取色", "Primary light color — pick directly from your background"));
+	addColorRow(
+		rig_rlay, LQ("🌑 阴影色", "🌑 Shadow Color"), [](const FxParams &p) { return p.shadow_color; },
+		[](FxParams &p, const Color3 &c) { p.shadow_color = c; },
+		LQ("暗处带一点背景底色，画面更深邃不会发灰", "Subtle background color in shadows for rich, non-muddy depth"));
+	addFloatSlider(
+		rig_rlay, LQ("🧭 光照方向", "🧭 Light Angle"), 0.0f, 360.0f, 0,
+		[](const FxParams &p) { return p.light_angle_deg; },
+		[](FxParams &p, float v) { p.light_angle_deg = v; },
+		LQ("0° 光从右边来，90° 从头顶照下，180° 从左边来", "0° right, 90° top, 180° left"), "°");
+	addFloatSlider(
+		rig_rlay, LQ("📐 照射范围", "📐 Light Spread"), 0.1f, 1.0f, 2,
+		[](const FxParams &p) { return p.light_elevation; },
+		[](FxParams &p, float v) { p.light_elevation = v; },
+		LQ("控制主光洒满画面的面积大小", "Controls how broadly the key light falls across the frame"));
+	rig_layout_->addWidget(rig_right, 1);
+	rig_card->bodyLayout()->addWidget(rig_host);
+	lay->addWidget(rig_card);
+
+	connect(light_dial_, &LightDialWidget::lightChanged, this, [this](float ang, float elev) {
+		if (syncing_ui_)
+			return;
+		beginContinuousUndo();
+		working_params_.light_angle_deg = ang;
+		working_params_.light_elevation = elev;
+		syncWidgetsFromParams(working_params_, light_dial_);
+		pushUiParamsToFilter(false, true);
+	});
+
+	// --- 手风琴 1：明暗与焦光 ---
+	auto *sec1 = new CollapsibleCard(
+		LQ("🌗 明暗与焦光", "🌗 Light Sculpture"), true,
+		LQ("压暗四周、留亮主角脸部，再给人物背光侧加一点立体阴影，2D 立刻有空间感。",
+		   "Dim surroundings, keep the character's face luminous, and sculpt directional 3D shading."));
+	auto *l1 = sec1->bodyLayout();
+	addBoolToggle(
+		l1, LQ("🌗 开启明暗立体", "🌗 Enable Sculpture"), [](const FxParams &p) { return p.sculpture_enabled; },
+		[](FxParams &p, bool v) { p.sculpture_enabled = v; },
+		LQ("总开关：关闭后恢复原本平光，不再压暗背景或打立体影", "Master switch for ambient dimming & directional shading"));
+	addFloatSlider(
+		l1, LQ("👤 人物亮度", "👤 Character Exp"), -2.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.char_exposure; },
+		[](FxParams &p, float v) { p.char_exposure = v; },
+		LQ("单独调人物整体亮暗，太亮往左压", "Character-only exposure adjustment"), " EV");
+	addFloatSlider(
+		l1, LQ("🖼️ 背景亮度", "🖼️ Background Exp"), -2.5f, 1.0f, 2,
+		[](const FxParams &p) { return p.bg_exposure; },
+		[](FxParams &p, float v) { p.bg_exposure = v; },
+		LQ("单独调背景整体亮暗，往左压更突出主角", "Background-only exposure adjustment"), " EV");
+	addFloatSlider(
+		l1, LQ("🌑 背景压暗", "🌑 BG Surround Dim"), 0.0f, 0.90f, 2,
+		[](const FxParams &p) { return p.bg_ambient_dim; },
+		[](FxParams &p, float v) { p.bg_ambient_dim = v; },
+		LQ("只压暗亮区外围的背景，让中间主角自然跳出来", "Dims outer background while leaving the key pool bright"));
+	addFloatSlider(
+		l1, LQ("🌗 边缘压暗", "🌗 Char Edge Dim"), 0.0f, 0.85f, 2,
+		[](const FxParams &p) { return p.char_ambient_dim; },
+		[](FxParams &p, float v) { p.char_ambient_dim = v; },
+		LQ("轻微压暗人物远离脸部的下半身/边缘，告别发飘贴图感", "Subtly darkens outer body edges to ground the avatar"));
+	addFloatSlider(
+		l1, LQ("🎭 立体阴影", "🎭 Directional Shade"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.char_dir_shade; },
+		[](FxParams &p, float v) { p.char_dir_shade = v; },
+		LQ("在人物背对主光的一侧压出自然暗面，更有 3D 立体感", "Soft directional shadow on the side facing away from key light"));
+	addFloatSlider(
+		l1, LQ("💡 脸部提亮", "💡 Face Key Pool"), 0.0f, 1.2f, 2,
+		[](const FxParams &p) { return p.key_pool_strength; },
+		[](FxParams &p, float v) { p.key_pool_strength = v; },
+		LQ("保护脸部和胸口亮区，避免压暗背景时把脸压黑", "Keeps face & upper torso bright when surroundings dim"));
+	addFloatSlider(
+		l1, LQ("⭕ 亮区大小", "⭕ Pool Radius"), 0.20f, 1.20f, 2,
+		[](const FxParams &p) { return p.key_pool_radius; },
+		[](FxParams &p, float v) { p.key_pool_radius = v; },
+		LQ("调大亮区照全身，调小只照亮头部和上半身", "Size of the soft focal light pool"));
+	addFloatSlider(
+		l1, LQ("↔️ 亮区左右", "↔️ Pool X"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.key_pool_x; },
+		[](FxParams &p, float v) { p.key_pool_x = v; },
+		LQ("把焦点亮区往左或往右移，对准你的皮套位置", "Horizontal center of the focal light pool"));
+	addFloatSlider(
+		l1, LQ("↕️ 亮区上下", "↕️ Pool Y"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.key_pool_y; },
+		[](FxParams &p, float v) { p.key_pool_y = v; },
+		LQ("把焦点亮区往上或往下移，对准脸部中心", "Vertical center of the focal light pool"));
+	addFloatSlider(
+		l1, LQ("🎨 暗部染彩", "🎨 Shadow Tint Depth"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.shadow_depth_tint; },
+		[](FxParams &p, float v) { p.shadow_depth_tint = v; },
+		LQ("控制阴影里带入多少暗部色调，越大电影色彩越浓", "Amount of shadow color infused into dark regions"));
+	lay->addWidget(sec1);
+
+	// --- 手风琴 2：人物融合 ---
+	auto *sec2 = new CollapsibleCard(
+		LQ("✨ 人物融合", "✨ Character Integration"), false,
+		LQ("让背景光自然包住皮套边缘、打亮发丝并在身后投出影子，彻底消除抠图感。",
+		   "Wraps background light around edges, adds directional hair rim light, and casts a soft backdrop shadow."));
+	auto *l2 = sec2->bodyLayout();
+	addBoolToggle(
+		l2, LQ("✨ 开启人物融合", "✨ Enable Integration"), [](const FxParams &p) { return p.integration_enabled; },
+		[](FxParams &p, bool v) { p.integration_enabled = v; },
+		LQ("总开关：控制包光、发丝逆光、柔化黑线与人物落影", "Master switch for light wrap, rim light, color-trace & cast shadow"));
+	addFloatSlider(
+		l2, LQ("🌈 边缘包光", "🌈 Light Wrap"), 0.0f, 1.6f, 2,
+		[](const FxParams &p) { return p.light_wrap_strength; },
+		[](FxParams &p, float v) { p.light_wrap_strength = v; },
+		LQ("让背景亮光轻轻漫过人物边缘，消除生硬的抠图切边", "Spills background luminance softly over character edges"));
+	addFloatSlider(
+		l2, LQ("📏 包光宽度", "📏 Wrap Width"), 2.0f, 45.0f, 1,
+		[](const FxParams &p) { return p.light_wrap_width; },
+		[](FxParams &p, float v) { p.light_wrap_width = v; },
+		LQ("背景光往人物里面渗入的宽窄（像素）", "Pixel spread of edge light wrap"));
+	addFloatSlider(
+		l2, LQ("🎨 跟随背景色", "🎨 Wrap BG Tint"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.light_wrap_bg_tint; },
+		[](FxParams &p, float v) { p.light_wrap_bg_tint = v; },
+		LQ("拉高则包光自动吸背景颜色，拉低则按主光颜色", "Higher samples live background colors; lower uses Key Color"));
+	addFloatSlider(
+		l2, LQ("⚡ 发丝逆光", "⚡ Rim Light"), 0.0f, 2.2f, 2,
+		[](const FxParams &p) { return p.rim_strength; },
+		[](FxParams &p, float v) { p.rim_strength = v; },
+		LQ("在靠近主光的一侧头发和肩膀打出闪亮轮廓线", "Directional rim highlight along hair and shoulders"));
+	addFloatSlider(
+		l2, LQ("📏 逆光宽度", "📏 Rim Width"), 1.0f, 22.0f, 1, [](const FxParams &p) { return p.rim_width; },
+		[](FxParams &p, float v) { p.rim_width = v; },
+		LQ("发丝逆光亮边的粗细", "Thickness of the rim highlight edge"));
+	addFloatSlider(
+		l2, LQ("🌫️ 逆光柔和度", "🌫️ Rim Softness"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.rim_softness; },
+		[](FxParams &p, float v) { p.rim_softness = v; },
+		LQ("往左是锋利二次元硬边逆光，往右晕开成奶油般柔和羽化光边",
+		   "Left = crisp anime cel edge; Right = creamy feathered studio rim glow"));
+	addFloatSlider(
+		l2, LQ("💧 逆光透明度", "💧 Rim Opacity"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.rim_opacity; },
+		[](FxParams &p, float v) { p.rim_opacity = v; },
+		LQ("像 PS 图层不透明度一样调逆光浓淡，拉低让逆光半透明自然透出头发细节",
+		   "Layer-style opacity blend for the rim highlight without changing its width or feathering"));
+	addFloatSlider(
+		l2, LQ("💡 随背景变亮", "💡 Rim BG Modulate"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.rim_bg_modulate; },
+		[](FxParams &p, float v) { p.rim_bg_modulate = v; },
+		LQ("身后有窗户/亮灯时逆光自动变强，暗处自动变柔", "Boosts rim light against bright windows/lights, softens in darkness"));
+	addBoolToggle(
+		l2, LQ("🔗 逆光跟主光", "🔗 Rim Uses Key Color"),
+		[](const FxParams &p) { return p.rim_use_master_light; },
+		[](FxParams &p, bool v) { p.rim_use_master_light = v; },
+		LQ("打开后逆光自动用主光颜色，关闭可单独挑颜色", "Follows Master Key Light color; turn off for a custom rim tint"));
+	addColorRow(
+		l2, LQ("🎨 逆光颜色", "🎨 Custom Rim Color"), [](const FxParams &p) { return p.rim_color; },
+		[](FxParams &p, const Color3 &c) { p.rim_color = c; },
+		LQ("关闭「逆光跟主光」时生效的专属发丝亮边颜色", "Custom rim highlight color when decoupled from Master Key"));
+	addFloatSlider(
+		l2, LQ("✏️ 柔化黑线", "✏️ Line Color-Trace"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.color_trace_strength; },
+		[](FxParams &p, float v) { p.color_trace_strength = v; },
+		LQ("把立绘死黑描边柔和染成周围发色/肤色，更有番剧质感", "Softly tints harsh black anime lineart into nearby hair/skin tones"));
+	addFloatSlider(
+		l2, LQ("🫧 边缘羽化", "🫧 Edge Soften"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.edge_soften; },
+		[](FxParams &p, float v) { p.edge_soften = v; },
+		LQ("轻微柔化人物最外圈锯齿边缘，减少硬边感", "Subtly feathers outer cutout edges to reduce aliasing"));
+	addFloatSlider(
+		l2, LQ("🪞 吸环境色", "🪞 Ambient Color Match"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.bg_color_match; },
+		[](FxParams &p, float v) { p.bg_color_match = v; },
+		LQ("让人物整体轻微沾上背景环境反光，色调更统一", "Subtly blends ambient background bounce color onto the character"));
+	addFloatSlider(
+		l2, LQ("👤 人物投影", "👤 Cast Shadow"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.cast_shadow_strength; },
+		[](FxParams &p, float v) { p.cast_shadow_strength = v; },
+		LQ("在背后墙面/幕布投出人物影子，真实感翻倍", "Projects a soft anime backdrop shadow behind the character"));
+	addFloatSlider(
+		l2, LQ("📏 投影距离", "📏 Shadow Offset"), 0.0f, 70.0f, 1,
+		[](const FxParams &p) { return p.cast_shadow_offset; },
+		[](FxParams &p, float v) { p.cast_shadow_offset = v; },
+		LQ("影子离人物多远：越小像贴墙，越大像站在空旷房间里", "Distance between character and projected backdrop shadow"));
+	lay->addWidget(sec2);
+
+	// --- 手风琴 3：辉光与氛围 ---
+	auto *sec3 = new CollapsibleCard(
+		LQ("💫 辉光与氛围", "💫 Glow & Atmosphere"), false,
+		LQ("给画面加上动漫电影般的高光发散、柔焦质感、胶片红边、光束与空气浮尘。",
+		   "Adds anime bloom, Black Pro-Mist diffusion, film halation, dual color para, volumetric rays, and dust."));
+	auto *l3 = sec3->bodyLayout();
+	addBoolToggle(
+		l3, LQ("💫 开启辉光氛围", "💫 Enable Glow & Atmos"), [](const FxParams &p) { return p.light_fx_enabled; },
+		[](FxParams &p, bool v) { p.light_fx_enabled = v; },
+		LQ("总开关：控制发光、柔焦、色片渐变、光束和微尘", "Master switch for bloom, diffusion, halation, rays & dust"));
+	addFloatSlider(
+		l3, LQ("🌟 高光发光", "🌟 Bloom"), 0.0f, 2.0f, 2, [](const FxParams &p) { return p.bloom_strength; },
+		[](FxParams &p, float v) { p.bloom_strength = v; },
+		LQ("让灯光、发丝和亮部自然往外散发光晕", "Multi-scale HDR glow around highlights and lights"));
+	addFloatSlider(
+		l3, LQ("🛡️ 防炸脸门槛", "🛡️ Bloom Threshold"), 0.15f, 1.20f, 2,
+		[](const FxParams &p) { return p.bloom_threshold; },
+		[](FxParams &p, float v) { p.bloom_threshold = v; },
+		LQ("往右拉高可只让最亮高光发光，白发和脸部绝不过曝", "Raise to keep white hair and skin crisp without blowing out"));
+	addFloatSlider(
+		l3, LQ("☁️ 空气大光晕", "☁️ Wide Veil"), 0.0f, 2.0f, 2,
+		[](const FxParams &p) { return p.bloom_wide_veil; },
+		[](FxParams &p, float v) { p.bloom_wide_veil = v; },
+		LQ("拉高会让光晕铺得更广更梦幻；想画面通透就往左拉低", "Wide atmospheric light veil; lower for crisper clarity"));
+	addFloatSlider(
+		l3, LQ("🎨 光晕染彩", "🎨 Bloom Tint"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.bloom_tint_strength; },
+		[](FxParams &p, float v) { p.bloom_tint_strength = v; },
+		LQ("给发出的高光晕染上一层氛围色（如粉/金/冰蓝）", "Tints highlight bloom with a mood color"));
+	addColorRow(
+		l3, LQ("🎨 光晕颜色", "🎨 Bloom Color"), [](const FxParams &p) { return p.bloom_tint_color; },
+		[](FxParams &p, const Color3 &c) { p.bloom_tint_color = c; },
+		LQ("发光光晕自带的梦幻色调", "Color tint applied to highlight glow"));
+	addFloatSlider(
+		l3, LQ("🌸 柔焦质感", "🌸 Anime Diffusion"), 0.0f, 1.2f, 2,
+		[](const FxParams &p) { return p.diffusion_strength; },
+		[](FxParams &p, float v) { p.diffusion_strength = v; },
+		LQ("像镜头前装了黑柔滤镜，线条变软更有梦幻日系感", "Black Pro-Mist optical softness for dreamy anime rendering"));
+	addFloatSlider(
+		l3, LQ("🖤 柔光立体", "🖤 Soft-Light Depth"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.diffusion_softlight; },
+		[](FxParams &p, float v) { p.diffusion_softlight = v; },
+		LQ("在柔光同时加深暗部层次，让画面高级不发灰", "Preserves dark contrast during diffusion to avoid haze"));
+	addFloatSlider(
+		l3, LQ("😊 人脸防糊", "😊 Face Clarity Guard"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.face_guard_strength; },
+		[](FxParams &p, float v) { p.face_guard_strength = v; },
+		LQ("拉高可保护眼睛和五官清晰锐利，不让柔光糊住脸", "Protects character eyes and facial details from softening"));
+	addFloatSlider(
+		l3, LQ("🔴 胶片红边", "🔴 Film Halation"), 0.0f, 1.6f, 2,
+		[](const FxParams &p) { return p.halation_strength; },
+		[](FxParams &p, float v) { p.halation_strength = v; },
+		LQ("经典电影胶片在亮暗交界处泛出的暖红光晕", "35mm film red-orange edge bleed around bright highlights"));
+	addColorRow(
+		l3, LQ("🎨 红边颜色", "🎨 Halation Color"), [](const FxParams &p) { return p.halation_color; },
+		[](FxParams &p, const Color3 &c) { p.halation_color = c; },
+		LQ("胶片晕边的颜色（经典胶片为暖橙红）", "Color of film halation fringe (classic warm red-orange)"));
+	addFloatSlider(
+		l3, LQ("🌅 主光暖渐变", "🌅 Warm Para Wash"), 0.0f, 1.2f, 2,
+		[](const FxParams &p) { return p.para_warm_strength; },
+		[](FxParams &p, float v) { p.para_warm_strength = v; },
+		LQ("在靠近主光的一边铺上一层柔和暖色氛围渐变", "Warm directional anime color-para wash on the key-light side"));
+	addFloatSlider(
+		l3, LQ("🌃 背光冷渐变", "🌃 Cool Para Wash"), 0.0f, 1.2f, 2,
+		[](const FxParams &p) { return p.para_cool_strength; },
+		[](FxParams &p, float v) { p.para_cool_strength = v; },
+		LQ("在背对主光的另一边压出一层冷色暗影渐变", "Cool directional shadow wash opposite the key light"));
+	addFloatSlider(
+		l3, LQ("🌤️ 耶稣光束", "🌤️ God Rays"), 0.0f, 1.4f, 2,
+		[](const FxParams &p) { return p.god_rays_strength; },
+		[](FxParams &p, float v) { p.god_rays_strength = v; },
+		LQ("顺着主光方向斜射进画面的柔和体积光线", "Volumetric light shafts angled along the Master Key Light"));
+	addFloatSlider(
+		l3, LQ("✨ 后景浮尘", "✨ Back Dust"), 0.0f, 1.5f, 2,
+		[](const FxParams &p) { return p.dust_back_strength; },
+		[](FxParams &p, float v) { p.dust_back_strength = v; },
+		LQ("飘在人物身后的微光灰尘颗粒，增加空气感", "Subtle floating dust motes behind the character"));
+	addFloatSlider(
+		l3, LQ("✨ 前景光点", "✨ Front Bokeh Dust"), 0.0f, 1.5f, 2,
+		[](const FxParams &p) { return p.dust_front_strength; },
+		[](FxParams &p, float v) { p.dust_front_strength = v; },
+		LQ("飘在镜头前的失焦大光点，增添电影景深感", "Soft out-of-focus particles drifting in front of the lens"));
+	lay->addWidget(sec3);
+
+	// --- 手风琴 4：光圈与调色 ---
+	auto *sec4 = new CollapsibleCard(
+		LQ("◎ 光圈与调色", "◎ Optics & Color Grade"), false,
+		LQ("调节真实大光圈柔和虚化、暗角颗粒、电影对比度，还能导入专业 .cube 3D LUT 调色包。",
+		   "Circular iris blur, optical vignette, film grain, cinema contrast, and .cube 3D LUT support."));
+	auto *l4 = sec4->bodyLayout();
+	addBoolToggle(
+		l4, LQ("◎ 开启光圈模糊", "◎ Enable Aperture Blur"), [](const FxParams &p) { return p.depth_enabled; },
+		[](FxParams &p, bool v) { p.depth_enabled = v; },
+		LQ("总开关：控制背景光圈模糊、前景光圈模糊和景深薄雾", "Master switch for BG/FG aperture blur & aerial haze"));
+	addFloatSlider(
+		l4, LQ("🔵 背景光圈模糊", "🔵 BG Aperture Blur"), 0.0f, 36.0f, 1,
+		[](const FxParams &p) { return p.bg_blur_radius; },
+		[](FxParams &p, float v) { p.bg_blur_radius = v; },
+		LQ("模拟大光圈相机的奶油般柔和虚化（无杂点），人物保持清晰",
+		   "Creamy circular iris camera blur on the background while character stays sharp"));
+	addFloatSlider(
+		l4, LQ("⚪ 高光光斑感", "⚪ Highlight Bokeh"), 0.0f, 2.5f, 2,
+		[](const FxParams &p) { return p.bg_bokeh_boost; },
+		[](FxParams &p, float v) { p.bg_bokeh_boost = v; },
+		LQ("让背景里的灯光和亮点虚化成圆润柔和的相机光斑", "Softly blooms bright background lights into circular iris discs"));
+	addFloatSlider(
+		l4, LQ("🟣 前景光圈模糊", "🟣 FG Aperture Blur"), 0.0f, 36.0f, 1,
+		[](const FxParams &p) { return p.fg_blur_radius; },
+		[](FxParams &p, float v) { p.fg_blur_radius = v; },
+		LQ("把挡在人物前面的花瓣/装饰虚化成近景失焦感", "Defocuses foreground props/petals in front of the character"));
+	addFloatSlider(
+		l4, LQ("🌫️ 景深薄雾", "🌫️ Aerial Haze"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.aerial_haze_strength; },
+		[](FxParams &p, float v) { p.aerial_haze_strength = v; },
+		LQ("在人物和背景之间加一层淡淡空气雾，拉远空间距离", "Adds gentle atmospheric depth haze between character and background"));
+	addColorRow(
+		l4, LQ("🎨 薄雾颜色", "🎨 Haze Color"), [](const FxParams &p) { return p.aerial_haze_color; },
+		[](FxParams &p, const Color3 &c) { p.aerial_haze_color = c; },
+		LQ("景深空气薄雾的色调", "Color tint of the aerial depth haze"));
+
+	addBoolToggle(
+		l4, LQ("📷 开启镜头质感", "📷 Enable Lens Optics"), [](const FxParams &p) { return p.lens_enabled; },
+		[](FxParams &p, bool v) { p.lens_enabled = v; },
+		LQ("总开关：控制四周暗角、边缘色散与胶片颗粒", "Master switch for vignette, chromatic aberration & film grain"));
+	addFloatSlider(
+		l4, LQ("🕶️ 四周暗角", "🕶️ Vignette"), 0.0f, 0.9f, 2,
+		[](const FxParams &p) { return p.vignette_strength; },
+		[](FxParams &p, float v) { p.vignette_strength = v; },
+		LQ("轻轻压暗画面四个角落，让注意力更集中", "Natural optical cos⁴ edge darkening to frame the subject"));
+	addColorRow(
+		l4, LQ("🎨 暗角颜色", "🎨 Vignette Color"), [](const FxParams &p) { return p.vignette_color; },
+		[](FxParams &p, const Color3 &c) { p.vignette_color = c; },
+		LQ("暗角压暗时的偏色（默认深黑蓝）", "Tint color for optical vignette corners"));
+	addFloatSlider(
+		l4, LQ("🌈 镜头彩边", "🌈 Chromatic Aberration"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.chromatic_aberration; },
+		[](FxParams &p, float v) { p.chromatic_aberration = v; },
+		LQ("画面最边缘微微错开红蓝边，模拟真实电影镜头（中间脸部受保护）",
+		   "Subtle radial RGB fringing near frame edges (center face protected)"));
+	addFloatSlider(
+		l4, LQ("🎞️ 胶片颗粒", "🎞️ Film Grain"), 0.0f, 0.25f, 3,
+		[](const FxParams &p) { return p.grain_strength; },
+		[](FxParams &p, float v) { p.grain_strength = v; },
+		LQ("细腻胶片质感，还能顺便消除直播压缩的色带断层", "Fine analog film texture that also reduces stream color banding"));
+
+	addBoolToggle(
+		l4, LQ("🎞️ 开启电影调色", "🎞️ Enable Color Grade"), [](const FxParams &p) { return p.color_enabled; },
+		[](FxParams &p, bool v) { p.color_enabled = v; },
+		LQ("总开关：控制整体亮度、电影对比度、色温与 3D LUT", "Master switch for exposure, contrast, temperature & 3D LUT"));
+	addFloatSlider(
+		l4, LQ("☀️ 整体亮度", "☀️ Exposure"), -1.5f, 1.5f, 2, [](const FxParams &p) { return p.exposure; },
+		[](FxParams &p, float v) { p.exposure = v; },
+		LQ("同时调亮或压暗整张成片", "Overall linear exposure adjustment"), " EV");
+	addFloatSlider(
+		l4, LQ("🌗 电影对比度", "🌗 Cinema Contrast"), 0.70f, 1.60f, 2,
+		[](const FxParams &p) { return p.contrast; },
+		[](FxParams &p, float v) { p.contrast = v; },
+		LQ("往右拉让明暗更分明、更有电影大片质感", "Mid-gray (0.18) pivoted cinema contrast"));
+	addFloatSlider(
+		l4, LQ("⬛ 压黑去灰", "⬛ Black Crush"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.toe_crush; },
+		[](FxParams &p, float v) { p.toe_crush = v; },
+		LQ("觉得画面蒙了一层灰时往右拉，暗部立刻通透深邃", "Deepens muddy shadow blacks for a crisp, zero-gray look"));
+	addFloatSlider(
+		l4, LQ("🎨 鲜艳度", "🎨 Saturation"), 0.0f, 1.80f, 2, [](const FxParams &p) { return p.saturation; },
+		[](FxParams &p, float v) { p.saturation = v; },
+		LQ("调节色彩浓淡，往左淡雅日系，往右浓郁鲜艳", "Color vibrancy with automatic highlight protection"));
+	addFloatSlider(
+		l4, LQ("🌡️ 冷暖色温", "🌡️ Temperature"), -1.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.temperature; },
+		[](FxParams &p, float v) { p.temperature = v; },
+		LQ("往左偏清冷蓝调，往右偏夕阳暖黄", "Left = cool blue, Right = warm golden"));
+	addFloatSlider(
+		l4, LQ("🔆 防止过曝", "🔆 Filmic Roll-Off"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.filmic_rolloff; },
+		[](FxParams &p, float v) { p.filmic_rolloff = v; },
+		LQ("柔顺压住最亮的高光，避免白发和皮肤爆成死白", "Smooth filmic highlight compression to prevent harsh clipping"));
+	addFloatSlider(
+		l4, LQ("✨ 高光染彩", "✨ Highlight Tint"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.highlight_tint_strength; },
+		[](FxParams &p, float v) { p.highlight_tint_strength = v; },
+		LQ("给画面最亮的地方淡淡染上一层色调", "Subtle tinting applied only to bright highlight regions"));
+	addColorRow(
+		l4, LQ("🎨 高光颜色", "🎨 Highlight Color"), [](const FxParams &p) { return p.highlight_tint_color; },
+		[](FxParams &p, const Color3 &c) { p.highlight_tint_color = c; },
+		LQ("高光部分染上的暖金/樱粉等色调", "Color tint for highlight tones"));
+
+	auto *lut_row = new QHBoxLayout();
+	lut_row->setSpacing(5);
+	lut_path_edit_ = new QLineEdit();
+	lut_path_edit_->setReadOnly(true);
+	lut_path_edit_->setMinimumWidth(0);
+	lut_path_edit_->setPlaceholderText(LQ("🎞️ 导入 .cube 3D 调色包...", "🎞️ Load Adobe .cube 3D LUT..."));
+	auto *lut_browse = new QPushButton(LQ("选择", "Load"));
+	lut_browse->setFixedSize(46, 26);
+	auto *lut_clear = new QPushButton(LQ("清除", "Clear"));
+	lut_clear->setFixedSize(46, 26);
+	lut_row->addWidget(lut_path_edit_, 1);
+	lut_row->addWidget(lut_browse);
+	lut_row->addWidget(lut_clear);
+	l4->addLayout(lut_row);
+	connect(lut_browse, &QPushButton::clicked, this, &OpticsDock::onBrowseLutClicked);
+	connect(lut_clear, &QPushButton::clicked, this, &OpticsDock::onClearLutClicked);
+
+	addFloatSlider(
+		l4, LQ("🎞️ 调色包浓度", "🎞️ LUT Strength"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.lut_strength; },
+		[](FxParams &p, float v) { p.lut_strength = v; },
+		LQ("控制已导入 .cube 调色滤镜的浓淡程度", "Blend intensity of the loaded .cube 3D LUT"));
+	lay->addWidget(sec4);
+
+	// --- 手风琴 5：创意特效 ---
+	auto *sec5 = new CollapsibleCard(
+		LQ("📺 创意特效", "📺 Creative FX"), false,
+		LQ("做出老电视机、广角鱼眼、赛博朋克故障花屏和全息扫描；弹幕点「免特效」不会跟着变形。",
+		   "Retro CRT TV, 8mm fisheye, cyberpunk glitch, VHS wave & hologram sweep; mark chat 'No FX' to keep it clean."));
+	auto *l5 = sec5->bodyLayout();
+	addBoolToggle(
+		l5, LQ("📺 开启创意特效", "📺 Enable Creative FX"),
+		[](const FxParams &p) { return p.special_fx_enabled; },
+		[](FxParams &p, bool v) { p.special_fx_enabled = v; },
+		LQ("总开关：开启下方鱼眼、电视机、扫描线和故障波动", "Master switch for fisheye, CRT, scanlines & glitch"));
+	addFloatSlider(
+		l5, LQ("🐟 鱼眼镜头", "🐟 Fisheye Lens"), -1.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.fx_fisheye; },
+		[](FxParams &p, float v) { p.fx_fisheye = v; },
+		LQ("往右拉出 8mm 广角凸起大头鱼眼，往左拉出向内凹陷畸变", "Positive = 8mm wide convex fisheye; Negative = pincushion"));
+	addFloatSlider(
+		l5, LQ("📺 电视机黑边", "📺 CRT Curvature"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.fx_crt_curvature; },
+		[](FxParams &p, float v) { p.fx_crt_curvature = v; },
+		LQ("模拟老式大屁股电视机的曲面屏幕和圆角黑边", "Retro curved CRT tube bezel and corner rounding"));
+	addFloatSlider(
+		l5, LQ("▤ 电视扫描线", "▤ Scanlines"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.fx_scanlines; },
+		[](FxParams &p, float v) { p.fx_scanlines = v; },
+		LQ("加上复古显像管的细密横向条纹和荧光像素点", "Fine horizontal CRT scanlines and RGB phosphor triads"));
+	addFloatSlider(
+		l5, LQ("⚡ 故障花屏", "⚡ Digital Glitch"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.fx_glitch; },
+		[](FxParams &p, float v) { p.fx_glitch = v; },
+		LQ("随机横向错位撕裂和红青色分离，赛博朋克必备", "Random horizontal slice tearing and RGB split bursts"));
+	addFloatSlider(
+		l5, LQ("〰️ 信号波纹", "〰️ VHS Signal Wave"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.fx_signal_wave; },
+		[](FxParams &p, float v) { p.fx_signal_wave = v; },
+		LQ("模拟录像带信号不稳的水波抖动和滚动雪花条", "Analog VHS tape wobble and rolling static snow"));
+	addFloatSlider(
+		l5, LQ("💫 全息扫光", "💫 Hologram Sweep"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.fx_flicker; },
+		[](FxParams &p, float v) { p.fx_flicker = v; },
+		LQ("屏幕轻微闪烁并有一道科幻全息光带从上往下扫过", "Subtle flicker with a descending sci-fi hologram scan bar"));
+	lay->addWidget(sec5);
+
+	// --- 手风琴 6：圆形聚光灯 ---
+	auto *sec_spot = new CollapsibleCard(
+		LQ("🔦 圆形聚光灯", "🔦 Followspot"), false,
+		LQ("打出一圈复古剧场圆形追光，圈内主角温暖通透、圈外整片压黑，独唱歌回超绝。",
+		   "Theatrical circular followspot: bright warm subject inside the beam, dramatic dark theater outside."));
+	auto *ls = sec_spot->bodyLayout();
+	addBoolToggle(
+		ls, LQ("🔦 开启圆形聚光", "🔦 Enable Followspot"), [](const FxParams &p) { return p.spot_enabled; },
+		[](FxParams &p, bool v) { p.spot_enabled = v; },
+		LQ("打开后立刻在画面中打出一圈柔和的剧场圆形追光斑", "Casts a theatrical circular spotlight onto the scene"));
+	addColorRow(
+		ls, LQ("🎨 灯光颜色", "🎨 Spot Color"), [](const FxParams &p) { return p.spot_color; },
+		[](FxParams &p, const Color3 &c) { p.spot_color = c; },
+		LQ("追光灯的颜色（默认复古暖金，也可换冷月白或粉色）", "Followspot beam color (warm tungsten, moonlight, or pink)"));
+	addFloatSlider(
+		ls, LQ("🌑 周围压黑", "🌑 Outside Darkness"), 0.0f, 0.98f, 2,
+		[](const FxParams &p) { return p.spot_outside_darkness; },
+		[](FxParams &p, float v) { p.spot_outside_darkness = v; },
+		LQ("把光圈外面的四周压黑，越高越有大剧院暗场沉浸感", "Darkens everything outside the spotlight beam"));
+	addFloatSlider(
+		ls, LQ("💡 光圈提亮", "💡 Beam Intensity"), 0.0f, 1.60f, 2,
+		[](const FxParams &p) { return p.spot_intensity; },
+		[](FxParams &p, float v) { p.spot_intensity = v; },
+		LQ("让光圈里面的主角和幕布更通透发光（自带防炸脸保护）", "Illuminates subject & backdrop inside the beam with highlight guard"));
+	addFloatSlider(
+		ls, LQ("⭕ 光圈大小", "⭕ Beam Radius"), 0.10f, 0.95f, 2,
+		[](const FxParams &p) { return p.spot_radius; },
+		[](FxParams &p, float v) { p.spot_radius = v; },
+		LQ("放大或缩小圆形聚光斑的照射范围", "Radius of the circular spotlight"));
+	addFloatSlider(
+		ls, LQ("🌫️ 边缘柔和", "🌫️ Edge Softness"), 0.04f, 0.85f, 2,
+		[](const FxParams &p) { return p.spot_softness; },
+		[](FxParams &p, float v) { p.spot_softness = v; },
+		LQ("往左光圈边界更清晰利落，往右过渡更柔和自然", "Left = crisp theatrical lens cutoff; Right = soft falloff"));
+	addFloatSlider(
+		ls, LQ("↕️ 椭圆比例", "↕️ Aspect Ratio"), 0.50f, 1.60f, 2,
+		[](const FxParams &p) { return p.spot_aspect; },
+		[](FxParams &p, float v) { p.spot_aspect = v; },
+		LQ("1.0 是正圆，调小变竖椭圆照全身，调大变横椭圆照桌面", "1.0 = circle; <1.0 tall oval for standing; >1.0 wide oval"));
+	addFloatSlider(
+		ls, LQ("↔️ 灯光左右", "↔️ Spot X"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.spot_x; },
+		[](FxParams &p, float v) { p.spot_x = v; },
+		LQ("左右移动圆光斑，对准你的位置", "Horizontal center of the followspot"));
+	addFloatSlider(
+		ls, LQ("↕️ 灯光上下", "↕️ Spot Y"), 0.0f, 1.0f, 2, [](const FxParams &p) { return p.spot_y; },
+		[](FxParams &p, float v) { p.spot_y = v; },
+		LQ("上下移动圆光斑，对准人物上半身或脸部", "Vertical center of the followspot"));
+	addFloatSlider(
+		ls, LQ("📐 空气光柱", "📐 Overhead Air Cone"), 0.0f, 1.20f, 2,
+		[](const FxParams &p) { return p.spot_beam_haze; },
+		[](FxParams &p, float v) { p.spot_beam_haze = v; },
+		LQ("从顶上斜射下来的一缕淡淡空气光柱，拉到 0 只留圆灯斑", "Subtle diagonal volumetric haze cone from overhead (0 = spot only)"));
+	lay->addWidget(sec_spot);
+
+	// --- 手风琴 7：舞台灯光 ---
+	auto *sec6 = new CollapsibleCard(
+		LQ("🎤 舞台灯光", "🎤 Stage Rig"), false,
+		LQ("歌回与 Live 演唱会灯阵：顶部双色摇头光束、主角追光和底部干冰雾光，自动避让不遮脸。",
+		   "Live concert rig: dual-color sweeping overhead beams, center spot & dry-ice floor glow with face protection."));
+	auto *l6 = sec6->bodyLayout();
+	addBoolToggle(
+		l6, LQ("🎤 开启舞台灯阵", "🎤 Enable Stage Rig"), [](const FxParams &p) { return p.stage_enabled; },
+		[](FxParams &p, bool v) { p.stage_enabled = v; },
+		LQ("总开关：一键打开演唱会摇头灯柱与舞台脚灯", "Master switch for concert beams & floor glow"));
+	addColorRow(
+		l6, LQ("🎨 主灯颜色 A", "🎨 Beam Color A"), [](const FxParams &p) { return p.stage_color_a; },
+		[](FxParams &p, const Color3 &c) { p.stage_color_a = c; },
+		LQ("单数光束和左侧地灯的颜色", "Color of odd beams and left stage floor glow"));
+	addColorRow(
+		l6, LQ("🎨 副灯颜色 B", "🎨 Beam Color B"), [](const FxParams &p) { return p.stage_color_b; },
+		[](FxParams &p, const Color3 &c) { p.stage_color_b = c; },
+		LQ("双数光束和右侧地灯的撞色", "Accent color of even beams and right floor glow"));
+	addFloatSlider(
+		l6, LQ("🔦 摇头光柱", "🔦 Moving Beams"), 0.0f, 1.8f, 2,
+		[](const FxParams &p) { return p.stage_beam_strength; },
+		[](FxParams &p, float v) { p.stage_beam_strength = v; },
+		LQ("从画面顶上往下扫射的舞台光柱亮度", "Brightness of sweeping overhead stage beams"));
+	addFloatSlider(
+		l6, LQ("🔢 光柱数量", "🔢 Beam Count"), 2.0f, 8.0f, 0,
+		[](const FxParams &p) { return p.stage_beam_count; },
+		[](FxParams &p, float v) { p.stage_beam_count = v; },
+		LQ("顶上同时亮几盏摇头灯（2 到 8 盏）", "Number of overhead stage lights (2–8)"), LQ(" 盏", ""));
+	addFloatSlider(
+		l6, LQ("📐 光柱宽窄", "📐 Beam Width"), 0.15f, 1.0f, 2,
+		[](const FxParams &p) { return p.stage_beam_width; },
+		[](FxParams &p, float v) { p.stage_beam_width = v; },
+		LQ("调小像细锐激光束，调大像宽大舞台面光", "Narrow for laser beams, wide for stage wash"));
+	addFloatSlider(
+		l6, LQ("🔄 摇摆速度", "🔄 Sweep Speed"), 0.0f, 2.0f, 2,
+		[](const FxParams &p) { return p.stage_sweep_speed; },
+		[](FxParams &p, float v) { p.stage_sweep_speed = v; },
+		LQ("拉到 0 保持静止定光，拉大就会像现场一样左右扫射", "0 = static beams; higher = sweeping live motion"));
+	addFloatSlider(
+		l6, LQ("🎯 中央追光", "🎯 Center Spot"), 0.0f, 1.5f, 2,
+		[](const FxParams &p) { return p.stage_spotlight; },
+		[](FxParams &p, float v) { p.stage_spotlight = v; },
+		LQ("从正上方照在主角身上的柔和空气追光柱", "Soft top-down air spotlight centered on the performer"));
+	addFloatSlider(
+		l6, LQ("💨 底部干冰光", "💨 Floor Fog Glow"), 0.0f, 1.5f, 2,
+		[](const FxParams &p) { return p.stage_floor_glow; },
+		[](FxParams &p, float v) { p.stage_floor_glow = v; },
+		LQ("画面最底向上泛起的双色舞台烟雾脚灯", "Dual-color dry-ice stage uplighting along the bottom edge"));
+	addFloatSlider(
+		l6, LQ("🎵 节奏呼吸", "🎵 Beat Pulse"), 0.0f, 1.0f, 2,
+		[](const FxParams &p) { return p.stage_pulse; },
+		[](FxParams &p, float v) { p.stage_pulse = v; },
+		LQ("让双色灯光跟着节奏交替明暗闪烁，拉到 0 保持稳定", "Alternating rhythmic dimming pulse (0 = steady)"));
+	lay->addWidget(sec6);
+
+	lay->addStretch(1);
+	return make_responsive_scroll(content);
+}
+
+// =============================================================================
+// Tab 3: 图层设置（独立光圈模糊 + 角色/免特效/免模糊 + 画质与呼吸视差）
+// =============================================================================
+QWidget *OpticsDock::buildLayersAndSettingsTab()
+{
+	auto *page = new QWidget();
+	auto *lay = new QVBoxLayout(page);
+	lay->setContentsMargins(0, 2, 2, 10);
+	lay->setSpacing(8);
+
+	auto *layer_card = new StudioCard(
+		LQ("📑 图层管理", "📑 Scene Layers"),
+		LQ("每层都能单独调光圈模糊；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰，弹幕建议两项都点亮。",
+		   "Set per-layer aperture blur or toggle tags: Char = subject, No FX = bypass grading/FX, Sharp = bypass blur (enable both for chat)."));
+	auto *llay = layer_card->bodyLayout();
+
+	layer_cards_host_ = new QWidget();
+	layer_cards_host_->setStyleSheet("background: transparent;");
+	layer_cards_layout_ = new QVBoxLayout(layer_cards_host_);
+	layer_cards_layout_->setContentsMargins(0, 0, 0, 0);
+	layer_cards_layout_->setSpacing(6);
+	llay->addWidget(layer_cards_host_);
+
+	auto *btn_row = new QHBoxLayout();
+	btn_row->setSpacing(5);
+	auto *refresh_layers_btn = new QPushButton(LQ("↻ 重扫图层", "↻ Rescan Layers"));
+	refresh_layers_btn->setFixedHeight(28);
+	refresh_layers_btn->setMinimumWidth(0);
+	refresh_layers_btn->setCursor(Qt::PointingHandCursor);
+	auto *clear_blur_btn = new QPushButton(LQ("🧹 清零模糊", "🧹 Clear Blurs"));
+	clear_blur_btn->setFixedHeight(28);
+	clear_blur_btn->setMinimumWidth(0);
+	clear_blur_btn->setCursor(Qt::PointingHandCursor);
+	btn_row->addWidget(refresh_layers_btn, 1);
+	btn_row->addWidget(clear_blur_btn, 1);
+	llay->addLayout(btn_row);
+
+	connect(refresh_layers_btn, &QPushButton::clicked, this, &OpticsDock::refreshSceneItems);
+	connect(clear_blur_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerBlurs);
+	lay->addWidget(layer_card);
+
+	auto *perf_card = new StudioCard(
+		LQ("⚙️ 画质与呼吸", "⚙️ Quality & Parallax"),
+		LQ("选显卡性能档位，或打开「呼吸视差」让背景、人物、前景轻轻错位浮动，静态背景秒变活！",
+		   "Choose GPU performance tier or enable 2.5D Breathing Parallax so BG, character, and FG gently drift in depth."));
+	auto *play = perf_card->bodyLayout();
+
+	auto *q_lbl = new QLabel(LQ("⚙️ 渲染画质", "⚙️ Render Quality"));
+	q_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px;");
+	play->addWidget(q_lbl);
+	quality_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(quality_combo_);
+	quality_combo_->addItem(LQ("轻量档 · 更省显卡", "Lite · Lowest GPU"), 0);
+	quality_combo_->addItem(LQ("标准档 · 推荐日常直播", "Standard · Recommended"), 1);
+	quality_combo_->addItem(LQ("剧场档 · 极致光圈模糊", "Cinema · Ultra Aperture Blur"), 2);
+	play->addWidget(quality_combo_);
+
+	connect(quality_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		working_params_.quality_tier = quality_combo_->itemData(idx).toInt();
+		pushUiParamsToFilter(false, true);
+	});
+
+	addFloatSlider(
+		play, LQ("⏱️ 切预设渐变", "⏱️ Preset Morph"), 0.0f, 2.5f, 2,
+		[](const FxParams &p) { return p.morph_duration; },
+		[](FxParams &p, float v) { p.morph_duration = v; },
+		LQ("点不同预设卡片时画面丝滑过渡的秒数", "Smooth crossfade duration when switching presets"),
+		LQ(" 秒", " s"));
+	addBoolToggle(
+		play, LQ("🫁 镜头呼吸视差", "🫁 Breathing Parallax"),
+		[](const FxParams &p) { return p.parallax_enabled; },
+		[](FxParams &p, bool v) { p.parallax_enabled = v; },
+		LQ("打开后背景、人物和前景会像手持相机呼吸一样错位轻晃，立体感超强",
+		   "Adds gentle opposing 2.5D depth drift between BG, character, and FG"));
+	addFloatSlider(
+		play, LQ("🌊 呼吸幅度", "🌊 Parallax Strength"), 0.0f, 1.50f, 2,
+		[](const FxParams &p) { return p.parallax_amount; },
+		[](FxParams &p, float v) { p.parallax_amount = v; },
+		LQ("控制背景和前景错位晃动的大小，推荐 0.40~0.80", "Amount of 2.5D depth sway (recommended 0.40–0.80)"));
+	addFloatSlider(
+		play, LQ("⏱️ 呼吸速度", "⏱️ Parallax Speed"), 0.10f, 2.00f, 2,
+		[](const FxParams &p) { return p.parallax_speed; },
+		[](FxParams &p, float v) { p.parallax_speed = v; },
+		LQ("控制呼吸晃动的快慢，调慢舒缓治愈，调快更有动感", "Speed of camera breathing motion"));
+	lay->addWidget(perf_card);
+
+	lay->addStretch(1);
+	return make_responsive_scroll(page);
+}
+
+// =============================================================================
+// Responsive Control Builders (Short icon titles + click "?" to expand 1-line plain-Chinese hint!)
+// =============================================================================
+
+void OpticsDock::addFloatSlider(QVBoxLayout *layout, const QString &label, float min_v, float max_v, int decimals,
+				std::function<float(const FxParams &)> getter,
+				std::function<void(FxParams &, float)> setter, const QString &tooltip,
+				const QString &suffix)
+{
+	auto *box = new QVBoxLayout();
+	box->setContentsMargins(0, 1, 0, 2);
+	box->setSpacing(3);
+
+	auto *top = new QHBoxLayout();
+	top->setContentsMargins(0, 0, 0, 0);
+	top->setSpacing(4);
+
+	auto *lbl = new QLabel(label);
+	lbl->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+	lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+
+	QLabel *hint_lbl = nullptr;
+	InfoCircleButton *help_btn = nullptr;
+	if (!tooltip.isEmpty()) {
+		hint_lbl = new QLabel(tooltip);
+		hint_lbl->setObjectName("ovfxItemHint");
+		hint_lbl->setWordWrap(true);
+		hint_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		hint_lbl->setVisible(false);
+
+		help_btn = new InfoCircleButton(14);
+		help_btn->setToolTip(LQ("点一下展开/收起小白说明", "Click to expand/collapse tip"));
+		connect(help_btn, &QAbstractButton::toggled, hint_lbl, &QLabel::setVisible);
+	}
+
+	auto *spin = new NoWheelDoubleSpinBox();
+	spin->setRange(static_cast<double>(min_v), static_cast<double>(max_v));
+	spin->setDecimals(decimals);
+	double step = (decimals == 0) ? 1.0 : (decimals == 1 ? 0.5 : (decimals == 2 ? 0.05 : 0.005));
+	spin->setSingleStep(step);
+	if (!suffix.isEmpty())
+		spin->setSuffix(suffix);
+
+	top->addWidget(lbl);
+	if (help_btn)
+		top->addWidget(help_btn, 0, Qt::AlignVCenter);
+	top->addStretch(1);
+	top->addWidget(spin);
+
+	auto *slider = new NoWheelSlider(Qt::Horizontal);
+	slider->setRange(0, 1000);
+	slider->setMinimumWidth(0);
+	slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+	if (!tooltip.isEmpty()) {
+		lbl->setToolTip(tooltip);
+		slider->setToolTip(tooltip);
+		spin->setToolTip(tooltip + LQ("\n（点这里可直接输数字，按回车生效）", "\n(Click to type exact number & press Enter)"));
+	}
+
+	box->addLayout(top);
+	if (hint_lbl)
+		box->addWidget(hint_lbl);
+	box->addWidget(slider);
+	layout->addLayout(box);
+
+	FloatRow fr{slider, spin, min_v, max_v, decimals, suffix, std::move(getter), std::move(setter)};
+	size_t idx = float_rows_.size();
+	float_rows_.push_back(std::move(fr));
+
+	connect(slider, &QSlider::valueChanged, this, [this, idx](int raw) {
+		const auto &r = float_rows_[idx];
+		float norm = static_cast<float>(raw) / 1000.0f;
+		float v = r.min_v + (r.max_v - r.min_v) * norm;
+		if (syncing_ui_)
+			return;
+		beginContinuousUndo();
+		r.setter(working_params_, v);
+		syncWidgetsFromParams(working_params_, r.slider);
+		pushUiParamsToFilter(false, false);
+		scheduleDebouncedPersist();
+	});
+
+	connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this, idx](double dv) {
+		if (syncing_ui_)
+			return;
+		recordUndoPoint();
+		const auto &r = float_rows_[idx];
+		float v = std::clamp(static_cast<float>(dv), r.min_v, r.max_v);
+		r.setter(working_params_, v);
+		syncWidgetsFromParams(working_params_, r.spin);
+		pushUiParamsToFilter(false, true);
+	});
+}
+
+void OpticsDock::addBoolToggle(QVBoxLayout *layout, const QString &label, std::function<bool(const FxParams &)> getter,
+			       std::function<void(FxParams &, bool)> setter, const QString &tooltip)
+{
+	auto *box = new QVBoxLayout();
+	box->setContentsMargins(0, 2, 0, 2);
+	box->setSpacing(3);
+
+	auto *row = new QHBoxLayout();
+	row->setContentsMargins(0, 0, 0, 0);
+	row->setSpacing(4);
+
+	auto *lbl = new QLabel(label);
+	lbl->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+	lbl->setStyleSheet("color: #E2E8F0; font-size: 11.5px; background: transparent;");
+
+	QLabel *hint_lbl = nullptr;
+	InfoCircleButton *help_btn = nullptr;
+	if (!tooltip.isEmpty()) {
+		hint_lbl = new QLabel(tooltip);
+		hint_lbl->setObjectName("ovfxItemHint");
+		hint_lbl->setWordWrap(true);
+		hint_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		hint_lbl->setVisible(false);
+
+		help_btn = new InfoCircleButton(14);
+		help_btn->setToolTip(LQ("点一下展开/收起小白说明", "Click to expand/collapse tip"));
+		connect(help_btn, &QAbstractButton::toggled, hint_lbl, &QLabel::setVisible);
+	}
+
+	auto *sw = new PillToggleSwitch();
+	if (!tooltip.isEmpty()) {
+		lbl->setToolTip(tooltip);
+		sw->setToolTip(tooltip);
+	}
+
+	row->addWidget(lbl);
+	if (help_btn)
+		row->addWidget(help_btn, 0, Qt::AlignVCenter);
+	row->addStretch(1);
+	row->addWidget(sw);
+	box->addLayout(row);
+	if (hint_lbl)
+		box->addWidget(hint_lbl);
+	layout->addLayout(box);
+
+	size_t idx = bool_rows_.size();
+	bool_rows_.push_back({sw, std::move(getter), std::move(setter)});
+
+	connect(sw, &PillToggleSwitch::toggled, this, [this, idx](bool checked) {
+		if (syncing_ui_)
+			return;
+		recordUndoPoint();
+		bool_rows_[idx].setter(working_params_, checked);
+		syncWidgetsFromParams(working_params_, bool_rows_[idx].toggle);
+		pushUiParamsToFilter(false, true);
+	});
+}
+
+void OpticsDock::addColorRow(QVBoxLayout *layout, const QString &label, std::function<Color3(const FxParams &)> getter,
+			     std::function<void(FxParams &, const Color3 &)> setter, const QString &tooltip)
+{
+	auto *box = new QVBoxLayout();
+	box->setContentsMargins(0, 1, 0, 2);
+	box->setSpacing(3);
+
+	auto *row = new QHBoxLayout();
+	row->setContentsMargins(0, 0, 0, 0);
+	row->setSpacing(4);
+
+	auto *lbl = new QLabel(label);
+	lbl->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+	lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	if (!tooltip.isEmpty())
+		lbl->setToolTip(tooltip);
+
+	QLabel *hint_lbl = nullptr;
+	InfoCircleButton *help_btn = nullptr;
+	if (!tooltip.isEmpty()) {
+		hint_lbl = new QLabel(tooltip);
+		hint_lbl->setObjectName("ovfxItemHint");
+		hint_lbl->setWordWrap(true);
+		hint_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		hint_lbl->setVisible(false);
+
+		help_btn = new InfoCircleButton(14);
+		help_btn->setToolTip(LQ("点一下展开/收起小白说明", "Click to expand/collapse tip"));
+		connect(help_btn, &QAbstractButton::toggled, hint_lbl, &QLabel::setVisible);
+	}
+
+	auto *ctrl = new ColorControlWidget(LQ("选择", "Pick ") + label);
+	if (!tooltip.isEmpty())
+		ctrl->setToolTip(tooltip);
+
+	row->addWidget(lbl);
+	if (help_btn)
+		row->addWidget(help_btn, 0, Qt::AlignVCenter);
+	row->addStretch(1);
+	row->addWidget(ctrl);
+	box->addLayout(row);
+	if (hint_lbl)
+		box->addWidget(hint_lbl);
+	layout->addLayout(box);
+
+	size_t idx = color_rows_.size();
+	color_rows_.push_back({ctrl, std::move(getter), std::move(setter)});
+
+	// Live preview while moving screen eyedropper over OBS preview (no disk spam)
+	connect(ctrl, &ColorControlWidget::colorPreviewed, this, [this, idx](const Color3 &c) {
+		if (syncing_ui_)
+			return;
+		beginContinuousUndo();
+		color_rows_[idx].setter(working_params_, c);
+		syncWidgetsFromParams(working_params_, color_rows_[idx].ctrl);
+		pushUiParamsToFilter(false, false);
+	});
+
+	// Final commit on click or QColorDialog accept
+	connect(ctrl, &ColorControlWidget::colorChanged, this, [this, idx](const Color3 &c) {
+		if (syncing_ui_)
+			return;
+		if (pending_undo_)
+			flushPendingUndo();
+		else
+			recordUndoPoint();
+		color_rows_[idx].setter(working_params_, c);
+		syncWidgetsFromParams(working_params_, color_rows_[idx].ctrl);
+		pushUiParamsToFilter(false, true);
+	});
+}
+
+// =============================================================================
+// Preset Cards & Responsive Grid Reflow
+// =============================================================================
+
+void OpticsDock::rebuildPresetCardGrid(int columns)
+{
+	if (!preset_grid_)
+		return;
+	const int cols = std::max(1, columns);
+	while (QLayoutItem *it = preset_grid_->takeAt(0)) {
+		if (QWidget *w = it->widget()) {
+			// Delete temporary empty-state placeholders, keep live PresetCardButtons
+			if (std::find(preset_cards_.begin(), preset_cards_.end(), w) == preset_cards_.end()) {
+				w->deleteLater();
+			}
+		}
+		delete it;
+	}
+	if (preset_cards_.empty()) {
+		auto *empty = new QLabel(
+			LQ("当前未安装预设包\n可直接点击上方「智能一键打光」自动出片，或点下方「导入预设包」加载 .ovfxpreset / .ovfxpack",
+			   "No preset packs installed yet.\nClick 'Smart Auto-Match' above for 1-click lighting, or 'Import Pack' to load .ovfxpreset / .ovfxpack files."),
+			preset_grid_host_);
+		empty->setWordWrap(true);
+		empty->setAlignment(Qt::AlignCenter);
+		empty->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		empty->setStyleSheet(
+			"QLabel { background: #131722; color: #7C879E; font-size: 11px; "
+			"border: 1px dashed #2A3248; border-radius: 8px; padding: 14px 10px; }");
+		preset_grid_->addWidget(empty, 0, 0, 1, 2);
+		preset_grid_->setColumnStretch(0, 1);
+		preset_grid_->setColumnStretch(1, 0);
+		return;
+	}
+	for (int i = 0; i < static_cast<int>(preset_cards_.size()); ++i) {
+		preset_grid_->addWidget(preset_cards_[i], i / cols, i % cols);
+	}
+	for (int c = 0; c < 2; ++c) {
+		preset_grid_->setColumnStretch(c, c < cols ? 1 : 0);
+	}
+}
+
+void OpticsDock::rebuildPresetActionBar(bool compact)
+{
+	if (!preset_actions_grid_ || !import_btn_ || !studio_btn_)
+		return;
+	while (QLayoutItem *it = preset_actions_grid_->takeAt(0)) {
+		delete it;
+	}
+	import_btn_->setText(compact ? LQ("导入预设", "Import") : LQ("导入预设包", "Import Pack"));
+	studio_btn_->setText(compact ? LQ("做多图层", "Studio") : LQ("制作多图层场景", "Scene Studio"));
+
+	// Balanced 6-column grid: Row 0 = 2 primary CTAs (3+3), Row 1 = 3 utility tools (2+2+2)
+	preset_actions_grid_->addWidget(import_btn_, 0, 0, 1, 3);
+	preset_actions_grid_->addWidget(studio_btn_, 0, 3, 1, 3);
+	preset_actions_grid_->addWidget(save_btn_, 1, 0, 1, 2);
+	preset_actions_grid_->addWidget(export_btn_, 1, 2, 1, 2);
+	preset_actions_grid_->addWidget(folder_btn_, 1, 4, 1, 2);
+	for (int c = 0; c < 6; ++c) {
+		preset_actions_grid_->setColumnStretch(c, 1);
+	}
+}
+
+void OpticsDock::updatePresetCardSelection()
+{
+	QString active_id = QString::fromStdString(working_params_.active_preset_id);
+	for (PresetCardButton *card : preset_cards_) {
+		card->setSelected(card->presetId() == active_id);
+	}
+}
+
+void OpticsDock::onPresetCardClicked(const QString &preset_id)
+{
+	if (!active_handle_)
+		return;
+	const PresetEntry *entry = PresetManager::instance().find_by_id(preset_id.toStdString());
+	if (!entry)
+		return;
+
+	++asset_req_gen_;
+	asset_downloader_.cancel();
+	if (dl_progress_box_)
+		dl_progress_box_->setVisible(false);
+
+	const bool auto_assets = auto_load_assets_toggle_ && auto_load_assets_toggle_->isChecked();
+
+	preset_desc_label_->setText(
+		LQ("已选用【%1】%2", "Applied [%1] %2")
+			.arg(QString::fromStdString(entry->pack_name), QString::fromStdString(entry->description)));
+	preset_desc_label_->setVisible(true);
+
+	recordUndoPoint();
+
+	FxParams next = entry->params;
+	next.character_sources = working_params_.character_sources;
+	if (auto_assets) {
+		// Preserve user's own bypasses & per-layer blurs while clearing stale [OVFX] managed entries
+		auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
+		auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
+		auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
+		next.ui_bypass_sources = join_source_list(clean_uis);
+		next.blur_bypass_sources = join_source_list(clean_blurbyp);
+		next.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
+	} else {
+		next.ui_bypass_sources = working_params_.ui_bypass_sources;
+		next.blur_bypass_sources = working_params_.blur_bypass_sources;
+		next.layer_blur_overrides = working_params_.layer_blur_overrides;
+	}
+	next.quality_tier = working_params_.quality_tier;
+	next.ab_compare_enabled = working_params_.ab_compare_enabled;
+	next.ab_split_pos = working_params_.ab_split_pos;
+	next.morph_duration = working_params_.morph_duration;
+	next.active_preset_id = entry->id;
+
+	working_params_ = next;
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(true, true);
+
+	if (auto_assets) {
+		if (!entry->asset_layers.empty()) {
+			startLoadPresetAssets(*entry);
+		} else {
+			int removed = SceneAssetLoader::clear_managed_layers(active_handle_);
+			if (removed > 0)
+				refreshSceneItems();
+		}
+	}
+}
+
+void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
+{
+	if (!active_handle_ || entry.asset_layers.empty())
+		return;
+
+	const uint64_t my_gen = ++asset_req_gen_;
+	void *target_handle = active_handle_;
+	const QString preset_title = QString::fromStdString(entry.name);
+	const int total_layers = static_cast<int>(entry.asset_layers.size());
+
+	if (dl_progress_box_) {
+		dl_progress_box_->setVisible(true);
+		dl_progress_bar_->setValue(0);
+		dl_status_label_->setText(
+			LQ("正在准备【%1】的 %2 个场景图层...", "Preparing %2 scene layers for [%1]...")
+				.arg(preset_title)
+				.arg(total_layers));
+	}
+
+	asset_downloader_.fetch_layers_async(
+		entry.id, entry.asset_layers,
+		[my_gen](int layer_idx, int total, const std::string &layer_name, int pct) {
+			if (!g_dock_instance)
+				return;
+			QString qn = QString::fromStdString(layer_name);
+			int overall = (total > 0) ? (((layer_idx - 1) * 100 + std::clamp(pct, 0, 100)) / total) : 0;
+			QMetaObject::invokeMethod(
+				g_dock_instance,
+				[my_gen, layer_idx, total, qn, overall]() {
+					if (!g_dock_instance || g_dock_instance->asset_req_gen_ != my_gen)
+						return;
+					if (g_dock_instance->dl_status_label_) {
+						g_dock_instance->dl_status_label_->setText(
+							LQ("拉取云端图层 (%1/%2)：%3", "Fetching layer (%1/%2): %3")
+								.arg(layer_idx)
+								.arg(total)
+								.arg(qn));
+					}
+					if (g_dock_instance->dl_progress_bar_)
+						g_dock_instance->dl_progress_bar_->setValue(overall);
+				},
+				Qt::QueuedConnection);
+		},
+		[my_gen, target_handle, preset_title](const AssetBatchResult &res) {
+			if (!g_dock_instance)
+				return;
+			QMetaObject::invokeMethod(
+				g_dock_instance,
+				[my_gen, target_handle, preset_title, res]() {
+					if (!g_dock_instance || g_dock_instance->asset_req_gen_ != my_gen)
+						return;
+					if (g_dock_instance->dl_progress_box_)
+						g_dock_instance->dl_progress_box_->setVisible(false);
+					if (res.cancelled)
+						return;
+					if (!res.ok) {
+						if (g_dock_instance->preset_desc_label_) {
+							g_dock_instance->preset_desc_label_->setText(
+								LQ("⚠ 云端图层载入失败：", "⚠ Cloud layer load failed: ") +
+								QString::fromStdString(res.error_message));
+							g_dock_instance->preset_desc_label_->setVisible(true);
+						}
+						return;
+					}
+					if (g_dock_instance->active_handle_ != target_handle)
+						return;
+
+					auto chars = split_source_list(g_dock_instance->working_params_.character_sources);
+					auto user_uis = strip_managed_names(
+						split_source_list(g_dock_instance->working_params_.ui_bypass_sources));
+
+					SceneAssetApplyReport rep = SceneAssetLoader::apply_resolved_layers(
+						target_handle, res.layers, chars, user_uis);
+					if (!rep.ok) {
+						if (g_dock_instance->preset_desc_label_) {
+							g_dock_instance->preset_desc_label_->setText(
+								LQ("⚠ 图层写入场景失败：", "⚠ Failed to insert layers: ") +
+								QString::fromStdString(rep.error_message));
+							g_dock_instance->preset_desc_label_->setVisible(true);
+						}
+						return;
+					}
+
+					// Merge preset-defined per-layer blurs & UI bypasses cleanly without clobbering user items
+					auto merged_blurs = strip_managed_blurs(parse_layer_blur_map(
+						g_dock_instance->working_params_.layer_blur_overrides));
+					for (const auto &kv : rep.applied_blurs) {
+						merged_blurs[kv.first] = kv.second;
+					}
+					g_dock_instance->working_params_.layer_blur_overrides =
+						serialize_layer_blur_map(merged_blurs);
+
+					auto user_blurbyp = strip_managed_names(
+						split_source_list(g_dock_instance->working_params_.blur_bypass_sources));
+					for (const auto &u : rep.applied_ui_names) {
+						user_uis.push_back(u);
+						user_blurbyp.push_back(u);
+					}
+					g_dock_instance->working_params_.ui_bypass_sources = join_source_list(user_uis);
+					g_dock_instance->working_params_.blur_bypass_sources = join_source_list(user_blurbyp);
+
+					g_dock_instance->pushUiParamsToFilter(false, true);
+					g_dock_instance->refreshSceneItems();
+
+					if (g_dock_instance->preset_desc_label_) {
+						QString ui_part = rep.created_ui > 0
+									  ? LQ(" · UI置顶 %1层", " · UI %1").arg(rep.created_ui)
+									  : QString();
+						g_dock_instance->preset_desc_label_->setText(
+							LQ("☁ 已自动载入【%1】：背景 %2层 · 前景 %3层%4（已缓存本地，下次秒开）",
+							   "☁ Loaded [%1]: %2 BG · %3 FG%4 (cached locally for instant switching)")
+								.arg(preset_title)
+								.arg(rep.created_bg)
+								.arg(rep.created_fg)
+								.arg(ui_part));
+						g_dock_instance->preset_desc_label_->setVisible(true);
+					}
+				},
+				Qt::QueuedConnection);
+		});
+}
+
+void OpticsDock::onClearManagedLayersClicked()
+{
+	++asset_req_gen_;
+	asset_downloader_.cancel();
+	if (dl_progress_box_)
+		dl_progress_box_->setVisible(false);
+
+	if (!active_handle_)
+		return;
+	int removed = SceneAssetLoader::clear_managed_layers(active_handle_);
+
+	auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
+	auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
+	auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
+	working_params_.ui_bypass_sources = join_source_list(clean_uis);
+	working_params_.blur_bypass_sources = join_source_list(clean_blurbyp);
+	working_params_.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
+	pushUiParamsToFilter(false, true);
+	refreshSceneItems();
+
+	if (preset_desc_label_) {
+		preset_desc_label_->setText(
+			removed > 0 ? LQ("已清理 %1 个由预设自动创建的 [OVFX] 图层（你的皮套与自有源未受影响）。",
+					 "Removed %1 auto-created [OVFX] preset layers (your own sources untouched).")
+					      .arg(removed)
+				    : LQ("当前场景没有需要清理的 [OVFX] 预设图层。",
+					 "No [OVFX] preset layers to clear in the current scene."));
+		preset_desc_label_->setVisible(true);
+	}
+}
+
+void OpticsDock::onOpenPresetStudioClicked()
+{
+	std::vector<PresetAssetLayer> seed = last_studio_layers_;
+	if (seed.empty()) {
+		const PresetEntry *cur = PresetManager::instance().find_by_id(working_params_.active_preset_id);
+		if (cur && !cur->asset_layers.empty())
+			seed = cur->asset_layers;
+	}
+
+	void *h = active_handle_;
+	FxParams p = working_params_;
+	PresetStudioDialog dlg(
+		working_params_, seed,
+		[h, p]() -> std::vector<PresetAssetLayer> {
+			return h ? SceneAssetLoader::capture_current_scene_layers(h, p)
+				 : std::vector<PresetAssetLayer>{};
+		},
+		this);
+
+	dlg.exec();
+	last_studio_layers_ = dlg.layers();
+
+	if (dlg.actionResult() == PresetStudioDialog::ActionResult::SavedToLibrary) {
+		PresetManager::instance().reload();
+		refreshPresets();
+		if (!dlg.savedPresetId().isEmpty()) {
+			onPresetCardClicked(dlg.savedPresetId());
+		}
+	}
+}
+
+// =============================================================================
+// Instance, Preset & Scene Item Sync
+// =============================================================================
+
+void OpticsDock::refreshInstances()
+{
+	syncing_ui_ = true;
+	void *prev = active_handle_;
+	instance_combo_->clear();
+
+	auto list = AnimeFilter::list_instances();
+	int restore_idx = -1;
+	for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+		const auto &inf = list[i];
+		QString text = QString("%1 · %2")
+				       .arg(QString::fromStdString(inf.parent_name),
+					    QString::fromStdString(inf.filter_name));
+		instance_combo_->addItem(text, QVariant::fromValue(reinterpret_cast<quintptr>(inf.handle)));
+		if (inf.handle == prev)
+			restore_idx = i;
+	}
+
+	if (list.empty()) {
+		active_handle_ = nullptr;
+		instance_combo_->addItem(LQ("请给场景添加 RabbitFX 滤镜", "Add RabbitFX Filter to an OBS Scene"),
+					 QVariant::fromValue<quintptr>(0));
+	} else {
+		int sel = restore_idx >= 0 ? restore_idx : 0;
+		instance_combo_->setCurrentIndex(sel);
+		active_handle_ = list[sel].handle;
+	}
+	syncing_ui_ = false;
+	loadSelectedInstanceToUi();
+}
+
+void OpticsDock::refreshPresets()
+{
+	const auto &all = PresetManager::instance().presets();
+
+	QString prev_pack = pack_filter_combo_->currentData().toString();
+	pack_filter_combo_->blockSignals(true);
+	pack_filter_combo_->clear();
+	pack_filter_combo_->addItem(LQ("全部预设包", "All Preset Packs"), "__ALL__");
+	std::set<std::string> packs;
+	for (const auto &p : all)
+		packs.insert(p.pack_name);
+	int sel_pack = 0;
+	int idx = 1;
+	for (const auto &pk : packs) {
+		QString qpk = QString::fromStdString(pk);
+		pack_filter_combo_->addItem(qpk, qpk);
+		if (qpk == prev_pack)
+			sel_pack = idx;
+		++idx;
+	}
+	pack_filter_combo_->setCurrentIndex(sel_pack);
+	pack_filter_combo_->blockSignals(false);
+
+	QString active_pack = pack_filter_combo_->currentData().toString();
+
+	while (QLayoutItem *it = preset_grid_->takeAt(0)) {
+		if (QWidget *w = it->widget()) {
+			w->deleteLater();
+		}
+		delete it;
+	}
+	preset_cards_.clear();
+	if (preset_desc_label_)
+		preset_desc_label_->setVisible(false);
+
+	for (const auto &entry : all) {
+		if (active_pack != "__ALL__" && QString::fromStdString(entry.pack_name) != active_pack)
+			continue;
+		bool has_remote = std::any_of(entry.asset_layers.begin(), entry.asset_layers.end(),
+					      [](const PresetAssetLayer &L) { return L.is_remote(); });
+		auto *card = new PresetCardButton(QString::fromStdString(entry.id), QString::fromStdString(entry.name),
+						  QString::fromStdString(entry.pack_name),
+						  QString::fromStdString(entry.description), entry.is_builtin,
+						  entry.params.light_color, entry.params.shadow_color,
+						  preset_grid_host_, static_cast<int>(entry.asset_layers.size()),
+						  has_remote);
+		connect(card, &PresetCardButton::clicked, this, &OpticsDock::onPresetCardClicked);
+		preset_cards_.push_back(card);
+	}
+
+	rebuildPresetCardGrid(current_preset_cols_ > 0 ? current_preset_cols_ : 1);
+	updatePresetCardSelection();
+}
+
+void OpticsDock::refreshSceneItems()
+{
+	quick_char_combo_->blockSignals(true);
+	quick_char_combo_->clear();
+	quick_char_combo_->addItem(LQ("（未指定 — 点击选择皮套/角色源）", "(Unassigned — Select Character Source)"), "");
+
+	while (QLayoutItem *it = layer_cards_layout_->takeAt(0)) {
+		if (QWidget *w = it->widget())
+			w->deleteLater();
+		delete it;
+	}
+	layer_rows_.clear();
+
+	if (active_handle_) {
+		auto items = AnimeFilter::get_instance_scene_items(active_handle_);
+		auto char_sel = split_source_list(working_params_.character_sources);
+		auto ui_sel = split_source_list(working_params_.ui_bypass_sources);
+		auto blur_byp_sel = split_source_list(working_params_.blur_bypass_sources);
+		auto blur_map = parse_layer_blur_map(working_params_.layer_blur_overrides);
+
+		auto contains = [](const std::vector<std::string> &v, const std::string &s) {
+			return std::find(v.begin(), v.end(), s) != v.end();
+		};
+
+		int quick_sel_idx = 0;
+		for (auto it = items.rbegin(); it != items.rend(); ++it) {
+			QString qn = QString::fromStdString(it->name);
+
+			quick_char_combo_->addItem(qn, qn);
+			if (!char_sel.empty() && char_sel[0] == it->name && quick_sel_idx == 0) {
+				quick_sel_idx = quick_char_combo_->count() - 1;
+			}
+
+			// Sleek per-layer dark card with [Role Tags] + [Independent Lens Blur Slider + Numeric Input]
+			auto *row_card = new QFrame(layer_cards_host_);
+			row_card->setObjectName("ovfxLayerRowCard");
+			row_card->setStyleSheet(
+				"QFrame#ovfxLayerRowCard { background: #131722; border: 1px solid #242B3D; border-radius: 8px; }");
+			auto *rlay = new QVBoxLayout(row_card);
+			rlay->setContentsMargins(8, 7, 8, 7);
+			rlay->setSpacing(5);
+
+			// Top line: Layer name + [角色] + [免特效] + [免模糊] pill buttons
+			auto *top = new QHBoxLayout();
+			top->setContentsMargins(0, 0, 0, 0);
+			top->setSpacing(4);
+
+			auto *name_lbl = new QLabel(qn);
+			name_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+			name_lbl->setToolTip(qn);
+			name_lbl->setStyleSheet(
+				it->visible ? "color: #F1F5F9; font-weight: bold; font-size: 11.5px; background: transparent;"
+					    : "color: #64748B; font-size: 11.5px; background: transparent;");
+
+			auto *char_btn = new QPushButton(LQ("角色", "Char"));
+			char_btn->setObjectName("ovfxTagChar");
+			char_btn->setCheckable(true);
+			char_btn->setChecked(contains(char_sel, it->name));
+			char_btn->setFixedHeight(22);
+			char_btn->setCursor(Qt::PointingHandCursor);
+			char_btn->setToolTip(LQ("标记为角色主体层（下方归背景，上方归前景，角色本身不吃背景/前景虚化）",
+						"Mark as Character subject (below = BG, above = FG; character stays sharp)"));
+
+			auto *ui_btn = new QPushButton(LQ("免特效", "No FX"));
+			ui_btn->setObjectName("ovfxTagUi");
+			ui_btn->setCheckable(true);
+			ui_btn->setChecked(contains(ui_sel, it->name));
+			ui_btn->setFixedHeight(22);
+			ui_btn->setCursor(Qt::PointingHandCursor);
+			ui_btn->setToolTip(LQ(
+				"豁免滤镜特效：跳过光影、聚光灯、调色、辉光与鱼眼/CRT/故障畸变，保留原色（不勾选「免模糊」时仍可虚化）",
+				"Bypass lighting, spotlight, grading, glow & creative FX (keeps original colors; can still blur unless Sharp is also on)"));
+
+			const bool is_blur_exempt = contains(blur_byp_sel, it->name);
+			auto *blur_bypass_btn = new QPushButton(LQ("免模糊", "Sharp"));
+			blur_bypass_btn->setObjectName("ovfxTagBlur");
+			blur_bypass_btn->setCheckable(true);
+			blur_bypass_btn->setChecked(is_blur_exempt);
+			blur_bypass_btn->setFixedHeight(22);
+			blur_bypass_btn->setCursor(Qt::PointingHandCursor);
+			blur_bypass_btn->setToolTip(LQ(
+				"豁免镜头模糊：跳过背景虚化、前景虚化与单层模糊，100% 保持清晰锐利（不勾选「免特效」时仍正常融入光影与特效）",
+				"Bypass BG/FG & per-layer blur to stay 100% crisp (still receives lighting & grading unless No FX is also on)"));
+
+			top->addWidget(name_lbl, 1);
+			top->addWidget(char_btn);
+			top->addWidget(ui_btn);
+			top->addWidget(blur_bypass_btn);
+			rlay->addLayout(top);
+
+			// Bottom line: Per-layer optical lens bokeh blur slider + direct editable numeric box
+			auto *bot = new QHBoxLayout();
+			bot->setContentsMargins(0, 0, 0, 0);
+			bot->setSpacing(6);
+
+			auto *bl_lbl = new QLabel(LQ("模糊", "Blur"));
+			bl_lbl->setStyleSheet("color: #8B95AB; font-size: 11px; background: transparent;");
+
+			auto *bl_slider = new NoWheelSlider(Qt::Horizontal);
+			bl_slider->setRange(0, 360); // 0.0 .. 36.0 px (0.1 precision)
+			bl_slider->setMinimumWidth(0);
+			bl_slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+			bl_slider->setToolTip(LQ("单独为该图层设置光学镜头散景模糊半径（px）",
+						 "Per-layer optical aperture blur radius (px)"));
+
+			auto *bl_spin = new NoWheelDoubleSpinBox();
+			bl_spin->setRange(0.0, 36.0);
+			bl_spin->setDecimals(1);
+			bl_spin->setSingleStep(0.5);
+			bl_spin->setSuffix(" px");
+			bl_spin->setMaximumWidth(68);
+			bl_spin->setMinimumWidth(52);
+
+			float cur_blur = 0.0f;
+			auto bit = blur_map.find(it->name);
+			if (bit != blur_map.end())
+				cur_blur = std::clamp(bit->second, 0.0f, 36.0f);
+			bl_slider->setValue(static_cast<int>(std::lround(cur_blur * 10.0f)));
+			bl_spin->setValue(static_cast<double>(cur_blur));
+			bl_slider->setEnabled(!is_blur_exempt);
+			bl_spin->setEnabled(!is_blur_exempt);
+
+			bot->addWidget(bl_lbl);
+			bot->addWidget(bl_slider, 1);
+			bot->addWidget(bl_spin);
+			rlay->addLayout(bot);
+
+			layer_cards_layout_->addWidget(row_card);
+
+			size_t row_idx = layer_rows_.size();
+			layer_rows_.push_back({it->name, char_btn, ui_btn, blur_bypass_btn, bl_slider, bl_spin});
+
+			connect(char_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
+			connect(ui_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
+			connect(blur_bypass_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
+
+			connect(bl_slider, &QSlider::valueChanged, this, [this, row_idx](int raw) {
+				if (syncing_ui_ || row_idx >= layer_rows_.size())
+					return;
+				beginContinuousUndo();
+				double val = static_cast<double>(raw) / 10.0;
+				syncing_ui_ = true;
+				layer_rows_[row_idx].blur_spin->setValue(val);
+				syncing_ui_ = false;
+				onLayerBlurChanged();
+			});
+			connect(bl_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+				[this, row_idx](double dv) {
+					if (syncing_ui_ || row_idx >= layer_rows_.size())
+						return;
+					recordUndoPoint();
+					syncing_ui_ = true;
+					layer_rows_[row_idx].blur_slider->setValue(
+						static_cast<int>(std::lround(dv * 10.0)));
+					syncing_ui_ = false;
+					onLayerBlurChanged();
+				});
+		}
+
+		if (items.empty()) {
+			auto *empty = new QLabel(LQ("当前场景暂无可见图层（或滤镜未添加到场景上）",
+						    "No visible layers in this scene (or filter not attached to a Scene)"),
+						 layer_cards_host_);
+			empty->setWordWrap(true);
+			empty->setAlignment(Qt::AlignCenter);
+			empty->setStyleSheet(
+				"QLabel { background: #131722; color: #7C879E; font-size: 11px; "
+				"border: 1px dashed #2A3248; border-radius: 8px; padding: 12px 8px; }");
+			layer_cards_layout_->addWidget(empty);
+		}
+
+		if (char_sel.size() > 1) {
+			quick_char_combo_->addItem(
+				LQ("（已多选 %1 个角色层）", "(%1 Character Layers Selected)").arg(char_sel.size()),
+				"__MULTI__");
+			quick_char_combo_->setCurrentIndex(quick_char_combo_->count() - 1);
+		} else {
+			quick_char_combo_->setCurrentIndex(quick_sel_idx);
+		}
+	} else {
+		auto *empty = new QLabel(LQ("请先给 OBS 场景添加「RabbitFX」滤镜",
+					    "Attach the 'RabbitFX' filter to an OBS Scene first"),
+					 layer_cards_host_);
+		empty->setWordWrap(true);
+		empty->setAlignment(Qt::AlignCenter);
+		empty->setStyleSheet(
+			"QLabel { background: #131722; color: #7C879E; font-size: 11px; "
+			"border: 1px dashed #2A3248; border-radius: 8px; padding: 12px 8px; }");
+		layer_cards_layout_->addWidget(empty);
+	}
+
+	quick_char_combo_->blockSignals(false);
+}
+
+void OpticsDock::onQuickCharComboChanged(int idx)
+{
+	if (syncing_ui_ || !active_handle_ || idx < 0)
+		return;
+	QString val = quick_char_combo_->itemData(idx).toString();
+	if (val == "__MULTI__")
+		return;
+
+	working_params_.character_sources = val.toStdString();
+	pushUiParamsToFilter(false, true);
+	syncLayerRowsFromParams(working_params_);
+}
+
+void OpticsDock::onLayerSelectionChanged()
+{
+	if (syncing_ui_ || !active_handle_)
+		return;
+
+	recordUndoPoint();
+
+	std::vector<std::string> chars;
+	std::vector<std::string> uis;
+	std::vector<std::string> blur_byps;
+	for (const auto &row : layer_rows_) {
+		if (row.char_btn && row.char_btn->isChecked())
+			chars.push_back(row.name);
+		if (row.ui_btn && row.ui_btn->isChecked())
+			uis.push_back(row.name);
+		const bool b_ex = row.blur_bypass_btn && row.blur_bypass_btn->isChecked();
+		if (b_ex)
+			blur_byps.push_back(row.name);
+		if (row.blur_slider)
+			row.blur_slider->setEnabled(!b_ex);
+		if (row.blur_spin)
+			row.blur_spin->setEnabled(!b_ex);
+	}
+
+	working_params_.character_sources = join_source_list(chars);
+	working_params_.ui_bypass_sources = join_source_list(uis);
+	working_params_.blur_bypass_sources = join_source_list(blur_byps);
+	pushUiParamsToFilter(false, true);
+
+	// Sync Tab 1 quick character dropdown without tearing down Tab 3 cards
+	quick_char_combo_->blockSignals(true);
+	int multi_idx = quick_char_combo_->findData("__MULTI__");
+	if (multi_idx >= 0)
+		quick_char_combo_->removeItem(multi_idx);
+	if (chars.empty()) {
+		quick_char_combo_->setCurrentIndex(0);
+	} else if (chars.size() == 1) {
+		int found = quick_char_combo_->findData(QString::fromStdString(chars[0]));
+		quick_char_combo_->setCurrentIndex(found >= 0 ? found : 0);
+	} else {
+		quick_char_combo_->addItem(
+			LQ("（已多选 %1 个角色层）", "(%1 Character Layers Selected)").arg(chars.size()), "__MULTI__");
+		quick_char_combo_->setCurrentIndex(quick_char_combo_->count() - 1);
+	}
+	quick_char_combo_->blockSignals(false);
+}
+
+void OpticsDock::onLayerBlurChanged()
+{
+	if (syncing_ui_ || !active_handle_)
+		return;
+
+	std::unordered_map<std::string, float> bmap;
+	for (const auto &row : layer_rows_) {
+		if (!row.blur_spin)
+			continue;
+		float v = static_cast<float>(row.blur_spin->value());
+		if (v > 0.05f)
+			bmap[row.name] = v;
+	}
+	working_params_.layer_blur_overrides = serialize_layer_blur_map(bmap);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onClearAllLayerBlurs()
+{
+	if (!active_handle_)
+		return;
+	recordUndoPoint();
+	working_params_.layer_blur_overrides.clear();
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget)
+{
+	bool prev_sync = syncing_ui_;
+	syncing_ui_ = true;
+	auto char_sel = split_source_list(p.character_sources);
+	auto ui_sel = split_source_list(p.ui_bypass_sources);
+	auto blur_byp_sel = split_source_list(p.blur_bypass_sources);
+	auto blur_map = parse_layer_blur_map(p.layer_blur_overrides);
+
+	auto contains = [](const std::vector<std::string> &v, const std::string &s) {
+		return std::find(v.begin(), v.end(), s) != v.end();
+	};
+
+	for (const auto &row : layer_rows_) {
+		if (row.char_btn && row.char_btn != skip_widget)
+			row.char_btn->setChecked(contains(char_sel, row.name));
+		if (row.ui_btn && row.ui_btn != skip_widget)
+			row.ui_btn->setChecked(contains(ui_sel, row.name));
+		const bool b_ex = contains(blur_byp_sel, row.name);
+		if (row.blur_bypass_btn && row.blur_bypass_btn != skip_widget)
+			row.blur_bypass_btn->setChecked(b_ex);
+		float b = 0.0f;
+		auto it = blur_map.find(row.name);
+		if (it != blur_map.end())
+			b = std::clamp(it->second, 0.0f, 36.0f);
+		if (row.blur_slider && row.blur_slider != skip_widget) {
+			row.blur_slider->setValue(static_cast<int>(std::lround(b * 10.0f)));
+			row.blur_slider->setEnabled(!b_ex);
+		}
+		if (row.blur_spin && row.blur_spin != skip_widget) {
+			row.blur_spin->setValue(static_cast<double>(b));
+			row.blur_spin->setEnabled(!b_ex);
+		}
+	}
+	syncing_ui_ = prev_sync;
+}
+
+void OpticsDock::loadSelectedInstanceToUi()
+{
+	if (!active_handle_ || !AnimeFilter::get_instance_params(active_handle_, working_params_)) {
+		updateTelemetry();
+		refreshSceneItems();
+		return;
+	}
+	syncWidgetsFromParams(working_params_);
+	refreshSceneItems();
+	updateTelemetry();
+}
+
+void OpticsDock::syncWidgetsFromParams(const FxParams &p, QWidget *skip_widget)
+{
+	syncing_ui_ = true;
+
+	for (const auto &r : float_rows_) {
+		float v = std::clamp(r.getter(p), r.min_v, r.max_v);
+		if (r.slider != skip_widget) {
+			float norm = (r.max_v > r.min_v) ? (v - r.min_v) / (r.max_v - r.min_v) : 0.0f;
+			r.slider->setValue(static_cast<int>(std::lround(norm * 1000.0f)));
+		}
+		if (r.spin != skip_widget) {
+			r.spin->setValue(static_cast<double>(v));
+		}
+	}
+	for (const auto &r : bool_rows_) {
+		if (r.toggle == skip_widget)
+			continue;
+		r.toggle->setChecked(r.getter(p));
+	}
+	for (const auto &r : color_rows_) {
+		if (r.ctrl == skip_widget)
+			continue;
+		r.ctrl->setColor(r.getter(p));
+	}
+
+	if (ab_toggle_btn_ != skip_widget) {
+		ab_toggle_btn_->setChecked(p.ab_compare_enabled);
+		ab_slider_bar_->setVisible(p.ab_compare_enabled);
+	}
+
+	if (quality_combo_ && quality_combo_ != skip_widget) {
+		int qidx = quality_combo_->findData(p.quality_tier);
+		if (qidx >= 0)
+			quality_combo_->setCurrentIndex(qidx);
+	}
+
+	if (lut_path_edit_)
+		lut_path_edit_->setText(QString::fromStdString(p.lut_path));
+	if (light_dial_ != skip_widget)
+		updateLightDialFromParams(p);
+
+	updatePresetCardSelection();
+	syncLayerRowsFromParams(p, skip_widget);
+
+	syncing_ui_ = false;
+}
+
+void OpticsDock::updateLightDialFromParams(const FxParams &p)
+{
+	if (!light_dial_)
+		return;
+	light_dial_->setLightState(p.light_angle_deg, p.light_elevation, to_qcolor(p.light_color),
+				   to_qcolor(p.shadow_color));
+}
+
+void OpticsDock::pushUiParamsToFilter(bool morph, bool persist)
+{
+	if (!active_handle_)
+		return;
+	if (persist && pending_persist_) {
+		pending_persist_ = false;
+		if (persist_timer_)
+			persist_timer_->stop();
+	}
+	AnimeFilter::apply_params_to_instance(active_handle_, working_params_, morph, persist);
+}
+
+void OpticsDock::scheduleDebouncedPersist()
+{
+	pending_persist_ = true;
+	if (persist_timer_)
+		persist_timer_->start();
+}
+
+void OpticsDock::flushPendingPersist()
+{
+	if (!pending_persist_)
+		return;
+	pending_persist_ = false;
+	if (persist_timer_)
+		persist_timer_->stop();
+	if (active_handle_)
+		AnimeFilter::apply_params_to_instance(active_handle_, working_params_, false, true);
+}
+
+void OpticsDock::updateTelemetry()
+{
+	// Skip all UI/mutex polling & CSS repaints when dock is closed/hidden
+	if (!isVisible())
+		return;
+
+	FilterInstanceInfo inf;
+	int mode = 0;
+	QString new_tel = "-- ms";
+	if (active_handle_ && AnimeFilter::get_instance_info(active_handle_, inf)) {
+		if (inf.is_scene_mode && inf.has_character_layer) {
+			mode = 1;
+		} else if (inf.is_scene_mode) {
+			mode = 2;
+		} else {
+			mode = 3;
+		}
+		new_tel = QString("%1×%2 · %3ms").arg(inf.width).arg(inf.height).arg(inf.last_frame_ms, 0, 'f', 1);
+	}
+
+	// Only re-parse Qt stylesheet when pill status actually transitions (eliminates periodic CSS churn)
+	if (mode != last_status_mode_) {
+		last_status_mode_ = mode;
+		if (mode == 0) {
+			status_pill_->setText(LQ("未绑定场景滤镜", "No Filter"));
+			status_pill_->setStyleSheet(
+				"QLabel { padding: 2px 8px; border-radius: 9px; background: #232A3B; color: #94A3B8; font-size: 11px; }");
+		} else if (mode == 1) {
+			status_pill_->setText(LQ("已分层", "Layered"));
+			status_pill_->setStyleSheet(
+				"QLabel { padding: 2px 8px; border-radius: 9px; background: rgba(16, 185, 129, 0.18); "
+				"color: #6EE7B7; border: 1px solid rgba(16, 185, 129, 0.35); font-size: 11px; font-weight: bold; }");
+		} else if (mode == 2) {
+			status_pill_->setText(LQ("待选角色源", "Pick Char"));
+			status_pill_->setStyleSheet(
+				"QLabel { padding: 2px 8px; border-radius: 9px; background: rgba(245, 158, 11, 0.18); "
+				"color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.35); font-size: 11px; font-weight: bold; }");
+		} else {
+			status_pill_->setText(LQ("单源模式", "Single Source"));
+			status_pill_->setStyleSheet(
+				"QLabel { padding: 2px 8px; border-radius: 9px; background: rgba(56, 189, 248, 0.16); "
+				"color: #7DD3FC; border: 1px solid rgba(56, 189, 248, 0.32); font-size: 11px; }");
+		}
+	}
+
+	if (new_tel != last_telemetry_text_) {
+		last_telemetry_text_ = new_tel;
+		telemetry_label_->setText(new_tel);
+	}
+}
+
+void OpticsDock::onResetCurrentPreset()
+{
+	if (!active_handle_)
+		return;
+	recordUndoPoint();
+	const PresetEntry *entry = PresetManager::instance().find_by_id(working_params_.active_preset_id);
+	FxParams next = entry ? entry->params : make_neutral_reset_params();
+	next.character_sources = working_params_.character_sources;
+	next.ui_bypass_sources = working_params_.ui_bypass_sources;
+	next.blur_bypass_sources = working_params_.blur_bypass_sources;
+	next.layer_blur_overrides = working_params_.layer_blur_overrides;
+	next.quality_tier = working_params_.quality_tier;
+	next.ab_compare_enabled = working_params_.ab_compare_enabled;
+	next.ab_split_pos = working_params_.ab_split_pos;
+	next.morph_duration = working_params_.morph_duration;
+	working_params_ = next;
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(true, true);
+}
+
+void OpticsDock::onResetAllToClean()
+{
+	if (!active_handle_)
+		return;
+	++asset_req_gen_;
+	asset_downloader_.cancel();
+	if (dl_progress_box_)
+		dl_progress_box_->setVisible(false);
+
+	recordUndoPoint();
+	int removed_layers = SceneAssetLoader::clear_managed_layers(active_handle_);
+
+	FxParams next = make_neutral_reset_params();
+	next.character_sources = working_params_.character_sources;
+	next.ui_bypass_sources =
+		join_source_list(strip_managed_names(split_source_list(working_params_.ui_bypass_sources)));
+	next.blur_bypass_sources =
+		join_source_list(strip_managed_names(split_source_list(working_params_.blur_bypass_sources)));
+	next.quality_tier = working_params_.quality_tier;
+	next.morph_duration = working_params_.morph_duration;
+	working_params_ = next;
+	if (preset_desc_label_) {
+		preset_desc_label_->setText(
+			removed_layers > 0
+				? LQ("已一键重置所有参数并清理 %1 个预设图层，当前为干净原画（可点顶部「撤销」恢复参数）。",
+				     "Reset all parameters and cleared %1 preset layers (click Undo to restore).")
+					  .arg(removed_layers)
+				: LQ("已一键重置所有参数与特效，当前为干净原画（可点顶部「撤销」恢复）。",
+				     "Reset all parameters and effects back to clean original (click Undo to restore)."));
+		preset_desc_label_->setVisible(true);
+	}
+	if (auto_adapt_hint_)
+		auto_adapt_hint_->setVisible(false);
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+	if (removed_layers > 0)
+		refreshSceneItems();
+}
+
+void OpticsDock::onAutoAdaptClicked()
+{
+	if (!active_handle_)
+		return;
+	if (auto_adapt_hint_) {
+		auto_adapt_hint_->setText(LQ("正在分析当前 OBS 画面光线与肤色...", "Analyzing live OBS lighting & tones..."));
+		auto_adapt_hint_->setVisible(true);
+	}
+
+	void *req_handle = active_handle_;
+	AnimeFilter::request_auto_adapt(req_handle, [req_handle](const FxParams &adapted, const std::string &summary) {
+		if (!g_dock_instance)
+			return;
+		QString qsum = QString::fromStdString(summary);
+		QMetaObject::invokeMethod(
+			g_dock_instance,
+			[req_handle, adapted, qsum]() {
+				if (!g_dock_instance || g_dock_instance->active_handle_ != req_handle)
+					return;
+				g_dock_instance->recordUndoPoint();
+				g_dock_instance->working_params_ = adapted;
+				g_dock_instance->syncWidgetsFromParams(g_dock_instance->working_params_);
+				g_dock_instance->pushUiParamsToFilter(true, true);
+				if (g_dock_instance->auto_adapt_hint_) {
+					g_dock_instance->auto_adapt_hint_->setText("✨ " + qsum);
+					g_dock_instance->auto_adapt_hint_->setVisible(true);
+				}
+			},
+			Qt::QueuedConnection);
+	});
+}
+
+// =============================================================================
+// Undo / Redo History Engine (Smart Drag Coalescing + Ctrl+Z / Ctrl+Y)
+// =============================================================================
+
+void OpticsDock::recordUndoPoint()
+{
+	flushPendingUndo();
+	constexpr size_t kMaxHistory = 60;
+	if (undo_stack_.size() >= kMaxHistory)
+		undo_stack_.erase(undo_stack_.begin());
+	undo_stack_.push_back(working_params_);
+	redo_stack_.clear();
+	updateUndoButtonState();
+}
+
+void OpticsDock::beginContinuousUndo()
+{
+	if (!pending_undo_) {
+		pending_undo_before_ = working_params_;
+		pending_undo_ = true;
+		updateUndoButtonState();
+	}
+	if (undo_commit_timer_)
+		undo_commit_timer_->start();
+}
+
+void OpticsDock::flushPendingUndo()
+{
+	if (!pending_undo_)
+		return;
+	if (undo_commit_timer_)
+		undo_commit_timer_->stop();
+	constexpr size_t kMaxHistory = 60;
+	if (undo_stack_.size() >= kMaxHistory)
+		undo_stack_.erase(undo_stack_.begin());
+	undo_stack_.push_back(pending_undo_before_);
+	redo_stack_.clear();
+	pending_undo_ = false;
+	updateUndoButtonState();
+}
+
+void OpticsDock::clearUndoHistory()
+{
+	if (undo_commit_timer_)
+		undo_commit_timer_->stop();
+	pending_undo_ = false;
+	undo_stack_.clear();
+	redo_stack_.clear();
+	updateUndoButtonState();
+}
+
+void OpticsDock::updateUndoButtonState()
+{
+	if (!undo_btn_)
+		return;
+	const size_t count = undo_stack_.size() + (pending_undo_ ? 1 : 0);
+	undo_btn_->setEnabled(count > 0);
+	undo_btn_->setText(count > 0 ? LQ("↶ 撤销(%1)", "↶ Undo(%1)").arg(count) : LQ("↶ 撤销", "↶ Undo"));
+}
+
+void OpticsDock::onUndoClicked()
+{
+	if (!active_handle_)
+		return;
+	flushPendingUndo();
+	if (undo_stack_.empty())
+		return;
+
+	redo_stack_.push_back(working_params_);
+	working_params_ = undo_stack_.back();
+	undo_stack_.pop_back();
+	updateUndoButtonState();
+
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onRedoClicked()
+{
+	if (!active_handle_ || redo_stack_.empty())
+		return;
+	flushPendingUndo();
+
+	undo_stack_.push_back(working_params_);
+	working_params_ = redo_stack_.back();
+	redo_stack_.pop_back();
+	updateUndoButtonState();
+
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onImportPresetClicked()
+{
+	QString file = QFileDialog::getOpenFileName(
+		this, LQ("导入 RabbitFX 预设或预设包", "Import RabbitFX Preset or Pack"), QString(),
+		LQ("RabbitFX 预设/预设包 (*.ovfxpreset *.rfxpreset *.ovfxpack *.rfxpack *.zip *.json);;所有文件 (*.*)",
+		   "RabbitFX Presets/Packs (*.ovfxpreset *.rfxpreset *.ovfxpack *.rfxpack *.zip *.json);;All Files (*.*)"));
+	if (file.isEmpty())
+		return;
+
+	std::string msg;
+	if (PresetManager::instance().import_preset_or_pack(file.toStdString(), msg)) {
+		refreshPresets();
+		QMessageBox::information(this, "RabbitFX", QString::fromStdString(msg));
+	} else {
+		QMessageBox::warning(this, LQ("导入失败", "Import Failed"), QString::fromStdString(msg));
+	}
+}
+
+void OpticsDock::onSavePresetClicked()
+{
+	bool ok = false;
+	QString name = QInputDialog::getText(this, LQ("保存自定义预设", "Save Custom Preset"),
+					     LQ("请输入预设名称：", "Enter preset name:"), QLineEdit::Normal,
+					     LQ("我的剧场影调", "My Cinema Look"), &ok);
+	if (!ok || name.trimmed().isEmpty())
+		return;
+
+	QString safe_id = name.trimmed().toLower().replace(QRegularExpression("[^a-z0-9\\x{4e00}-\\x{9fff}]+"), "_");
+	if (safe_id.isEmpty())
+		safe_id = "custom_preset";
+
+	PresetEntry e;
+	e.id = "user_" + safe_id.toStdString();
+	e.name = name.trimmed().toStdString();
+	e.author = L("自定义", "Custom");
+	e.pack_name = L("我的预设", "My Presets");
+	e.category = L("自定义影调", "Custom Look");
+	e.description = L("从 RabbitFX 摄影工作台保存", "Saved from RabbitFX Workbench");
+	e.params = working_params_;
+
+	QString dest = QDir(QString::fromStdString(PresetManager::instance().user_presets_dir()))
+			       .filePath(safe_id + ".ovfxpreset");
+	std::string err;
+	if (PresetManager::instance().save_preset_file(e, dest.toStdString(), err)) {
+		PresetManager::instance().reload();
+		refreshPresets();
+	} else {
+		QMessageBox::warning(this, LQ("保存失败", "Save Failed"), QString::fromStdString(err));
+	}
+}
+
+void OpticsDock::onExportPresetClicked()
+{
+	QString dest = QFileDialog::getSaveFileName(this, LQ("导出 .ovfxpreset 预设文件", "Export .ovfxpreset File"),
+						    "my_cinema_look.ovfxpreset",
+						    LQ("RabbitFX 预设 (*.ovfxpreset *.rfxpreset)",
+						       "RabbitFX Preset (*.ovfxpreset *.rfxpreset)"));
+	if (dest.isEmpty())
+		return;
+
+	QFileInfo fi(dest);
+	PresetEntry e;
+	e.id = fi.completeBaseName().toLower().toStdString();
+	e.name = fi.completeBaseName().toStdString();
+	e.author = L("创作者", "Creator");
+	e.pack_name = L("创作者预设包", "Creator Pack");
+	e.category = L("剧场影调", "Cinema");
+	e.description = L("由 RabbitFX 导出的动画摄影预设", "Anime photography preset exported from RabbitFX");
+	e.params = working_params_;
+
+	std::string err;
+	if (PresetManager::instance().save_preset_file(e, dest.toStdString(), err)) {
+		QMessageBox::information(this, LQ("导出成功", "Export Succeeded"),
+					 LQ("已导出预设文件：\n", "Preset file exported:\n") + dest);
+	} else {
+		QMessageBox::warning(this, LQ("导出失败", "Export Failed"), QString::fromStdString(err));
+	}
+}
+
+void OpticsDock::onBrowseLutClicked()
+{
+	QString file = QFileDialog::getOpenFileName(this, LQ("选择 Adobe 3D LUT (.cube)", "Select Adobe 3D LUT (.cube)"),
+						    QString(), "Adobe 3D LUT (*.cube)");
+	if (file.isEmpty())
+		return;
+	recordUndoPoint();
+	working_params_.lut_path = file.toStdString();
+	if (working_params_.lut_strength <= 0.01f)
+		working_params_.lut_strength = 0.75f;
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onClearLutClicked()
+{
+	recordUndoPoint();
+	working_params_.lut_path.clear();
+	working_params_.lut_strength = 0.0f;
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+} // namespace ovfx

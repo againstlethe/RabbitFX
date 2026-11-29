@@ -1,0 +1,449 @@
+// RabbitFX v0.9.3 - True Photographic Circular Iris / Aperture Blur (光圈模糊) & Ambient Environment Blur
+// 2-Stage Pre-Smooth + Exact Hex-Lattice Concentric Circular Aperture Disc (19-tap / 37-tap):
+// Zero dotted/ringed aliasing on anime lineart, buttery-smooth creamy f/1.4 optical aperture bokeh!
+// Copyright (C) 2026 RabbitFX Contributors (againstlethe) (GPL-2.0-or-later)
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float2 texel_size;
+uniform float  blur_radius;
+uniform float  bokeh_boost;
+uniform float  kawase_offset;
+uniform float2 uv_offset;
+uniform float  uv_scale;
+uniform float  input_is_srgb;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData v_out;
+	v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	v_out.uv  = v_in.uv;
+	return v_out;
+}
+
+float luma_lin(float3 c)
+{
+	return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 srgb_to_lin_fast(float3 c)
+{
+	return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+float3 lin_to_srgb(float3 c)
+{
+	c = max(c, 0.0);
+	float3 lo = c * 12.92;
+	float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+	return lerp(lo, hi, step(0.0031308, c));
+}
+
+float2 apply_parallax_uv(float2 uv)
+{
+	float s = max(uv_scale, 0.5);
+	return clamp((uv - 0.5) / s + 0.5 + uv_offset, 0.0, 1.0);
+}
+
+float4 sample_layer_linear(float2 uv)
+{
+	float4 s = image.Sample(linearClamp, uv);
+	float a = saturate(s.a);
+	if (a <= 1e-5) {
+		float peak = max(max(s.r, s.g), s.b);
+		if (peak > 1e-4) {
+			return float4(srgb_to_lin_fast(saturate(s.rgb)), 1.0);
+		}
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float3 straight = saturate(s.rgb / a);
+	return float4(srgb_to_lin_fast(straight) * a, a);
+}
+
+float4 sample_input_linear(float2 uv)
+{
+	if (input_is_srgb > 0.5) {
+		return sample_layer_linear(uv);
+	}
+	return image.Sample(linearClamp, uv);
+}
+
+// =============================================================================
+// STAGE 1: Soft Anti-Aliasing 4-Tap Bilinear Box Pre-Filter (eliminates 1px anime line dots!)
+// =============================================================================
+float4 PSIrisPreDown(VertData v_in) : TARGET
+{
+	float2 base_uv = (input_is_srgb > 0.5) ? apply_parallax_uv(v_in.uv) : v_in.uv;
+	float2 d = texel_size * 0.55;
+	float4 c0 = sample_input_linear(base_uv + float2(-d.x, -d.y));
+	float4 c1 = sample_input_linear(base_uv + float2( d.x, -d.y));
+	float4 c2 = sample_input_linear(base_uv + float2(-d.x,  d.y));
+	float4 c3 = sample_input_linear(base_uv + float2( d.x,  d.y));
+	return (c0 + c1 + c2 + c3) * 0.25;
+}
+
+// =============================================================================
+// STAGE 2A: 19-Tap Concentric Circular Iris Aperture Blur (1 + 6 + 12 hex lattice, Lite tier)
+// =============================================================================
+float4 PSBokehDisk16(VertData v_in) : TARGET
+{
+	float2 base_uv = (input_is_srgb > 0.5) ? apply_parallax_uv(v_in.uv) : v_in.uv;
+	if (blur_radius <= 0.05) {
+		return sample_input_linear(base_uv);
+	}
+
+	// Uniform concentric circular aperture lattice: Ring 0 (1) + Ring 1 (6 @ r=0.48) + Ring 2 (12 @ r=0.96)
+	const float3 kIris19[19] = {
+		float3( 0.000000,  0.000000, 1.00),
+		float3( 0.480000,  0.000000, 1.00),
+		float3( 0.240000,  0.415692, 1.00),
+		float3(-0.240000,  0.415692, 1.00),
+		float3(-0.480000,  0.000000, 1.00),
+		float3(-0.240000, -0.415692, 1.00),
+		float3( 0.240000, -0.415692, 1.00),
+		float3( 0.960000,  0.000000, 0.84),
+		float3( 0.831384,  0.480000, 0.84),
+		float3( 0.480000,  0.831384, 0.84),
+		float3( 0.000000,  0.960000, 0.84),
+		float3(-0.480000,  0.831384, 0.84),
+		float3(-0.831384,  0.480000, 0.84),
+		float3(-0.960000,  0.000000, 0.84),
+		float3(-0.831384, -0.480000, 0.84),
+		float3(-0.480000, -0.831384, 0.84),
+		float3( 0.000000, -0.960000, 0.84),
+		float3( 0.480000, -0.831384, 0.84),
+		float3( 0.831384, -0.480000, 0.84)
+	};
+
+	float2 scale = blur_radius * texel_size;
+	float3 acc_rgb = float3(0.0, 0.0, 0.0);
+	float w_sum = 0.0;
+	float a_sum = 0.0;
+	float a_wsum = 0.0;
+	const float boost_k = bokeh_boost * 2.2;
+
+	[unroll]
+	for (int i = 0; i < 19; ++i) {
+		float4 s = sample_input_linear(base_uv + kIris19[i].xy * scale);
+		float lum = luma_lin(s.rgb);
+		float aperture_w = kIris19[i].z;
+		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
+		acc_rgb += s.rgb * hw;
+		w_sum += hw;
+		a_sum += s.a * aperture_w;
+		a_wsum += aperture_w;
+	}
+
+	return float4(acc_rgb / max(w_sum, 1e-4), a_sum / max(a_wsum, 1e-4));
+}
+
+// =============================================================================
+// STAGE 2B: 37-Tap Photographic Circular Iris Aperture Blur (1 + 6 + 12 + 18 rings, Standard & Cinema)
+// =============================================================================
+float4 PSBokehDisk32(VertData v_in) : TARGET
+{
+	float2 base_uv = (input_is_srgb > 0.5) ? apply_parallax_uv(v_in.uv) : v_in.uv;
+	if (blur_radius <= 0.05) {
+		return sample_input_linear(base_uv);
+	}
+
+	// Exact 3-ring equilateral concentric circular aperture disc (1 + 6 + 12 + 18 = 37 taps)
+	// Soft-feathered outer optical rim (0.78) mimics coated multi-blade camera aperture!
+	const float3 kIris37[37] = {
+		// Ring 0 (1)
+		float3( 0.000000,  0.000000, 1.00),
+		// Ring 1 (6 @ r = 0.333)
+		float3( 0.333333,  0.000000, 1.00),
+		float3( 0.166667,  0.288675, 1.00),
+		float3(-0.166667,  0.288675, 1.00),
+		float3(-0.333333,  0.000000, 1.00),
+		float3(-0.166667, -0.288675, 1.00),
+		float3( 0.166667, -0.288675, 1.00),
+		// Ring 2 (12 @ r = 0.667)
+		float3( 0.666667,  0.000000, 0.96),
+		float3( 0.577350,  0.333333, 0.96),
+		float3( 0.333333,  0.577350, 0.96),
+		float3( 0.000000,  0.666667, 0.96),
+		float3(-0.333333,  0.577350, 0.96),
+		float3(-0.577350,  0.333333, 0.96),
+		float3(-0.666667,  0.000000, 0.96),
+		float3(-0.577350, -0.333333, 0.96),
+		float3(-0.333333, -0.577350, 0.96),
+		float3( 0.000000, -0.666667, 0.96),
+		float3( 0.333333, -0.577350, 0.96),
+		float3( 0.577350, -0.333333, 0.96),
+		// Ring 3 (18 @ r = 1.000)
+		float3( 1.000000,  0.000000, 0.78),
+		float3( 0.939693,  0.342020, 0.78),
+		float3( 0.766044,  0.642788, 0.78),
+		float3( 0.500000,  0.866025, 0.78),
+		float3( 0.173648,  0.984808, 0.78),
+		float3(-0.173648,  0.984808, 0.78),
+		float3(-0.500000,  0.866025, 0.78),
+		float3(-0.766044,  0.642788, 0.78),
+		float3(-0.939693,  0.342020, 0.78),
+		float3(-1.000000,  0.000000, 0.78),
+		float3(-0.939693, -0.342020, 0.78),
+		float3(-0.766044, -0.642788, 0.78),
+		float3(-0.500000, -0.866025, 0.78),
+		float3(-0.173648, -0.984808, 0.78),
+		float3( 0.173648, -0.984808, 0.78),
+		float3( 0.500000, -0.866025, 0.78),
+		float3( 0.766044, -0.642788, 0.78),
+		float3( 0.939693, -0.342020, 0.78)
+	};
+
+	float2 scale = blur_radius * texel_size;
+	float3 acc_rgb = float3(0.0, 0.0, 0.0);
+	float w_sum = 0.0;
+	float a_sum = 0.0;
+	float a_wsum = 0.0;
+	const float boost_k = bokeh_boost * 2.4;
+
+	[unroll]
+	for (int i = 0; i < 37; ++i) {
+		float4 s = sample_input_linear(base_uv + kIris37[i].xy * scale);
+		float lum = luma_lin(s.rgb);
+		float aperture_w = kIris37[i].z;
+		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
+		acc_rgb += s.rgb * hw;
+		w_sum += hw;
+		a_sum += s.a * aperture_w;
+		a_wsum += aperture_w;
+	}
+
+	return float4(acc_rgb / max(w_sum, 1e-4), a_sum / max(a_wsum, 1e-4));
+}
+
+// Fast Dual-Kawase downsample for compact 1/8 -> 1/16 Background Ambient Light Map
+float4 PSBgEnvDown(VertData v_in) : TARGET
+{
+	float2 base_uv = (input_is_srgb > 0.5) ? apply_parallax_uv(v_in.uv) : v_in.uv;
+	float2 hp = texel_size * (0.5 + kawase_offset);
+	float4 sum = sample_input_linear(base_uv) * 4.0;
+	sum += sample_input_linear(base_uv - hp);
+	sum += sample_input_linear(base_uv + hp);
+	sum += sample_input_linear(base_uv + float2(hp.x, -hp.y));
+	sum += sample_input_linear(base_uv - float2(hp.x, -hp.y));
+	return sum * 0.125;
+}
+
+// =============================================================================
+// Per-Layer Iris Aperture Blur (19-tap / 37-tap, premultiplied sRGB output)
+// =============================================================================
+float4 PSIrisLayerPre(VertData v_in) : TARGET
+{
+	float2 d = texel_size * 0.55;
+	float4 c0 = sample_layer_linear(v_in.uv + float2(-d.x, -d.y));
+	float4 c1 = sample_layer_linear(v_in.uv + float2( d.x, -d.y));
+	float4 c2 = sample_layer_linear(v_in.uv + float2(-d.x,  d.y));
+	float4 c3 = sample_layer_linear(v_in.uv + float2( d.x,  d.y));
+	return (c0 + c1 + c2 + c3) * 0.25;
+}
+
+float4 PSBokehLayer16(VertData v_in) : TARGET
+{
+	if (blur_radius <= 0.05) {
+		return image.Sample(linearClamp, v_in.uv);
+	}
+
+	const float3 kIris19[19] = {
+		float3( 0.000000,  0.000000, 1.00),
+		float3( 0.480000,  0.000000, 1.00),
+		float3( 0.240000,  0.415692, 1.00),
+		float3(-0.240000,  0.415692, 1.00),
+		float3(-0.480000,  0.000000, 1.00),
+		float3(-0.240000, -0.415692, 1.00),
+		float3( 0.240000, -0.415692, 1.00),
+		float3( 0.960000,  0.000000, 0.84),
+		float3( 0.831384,  0.480000, 0.84),
+		float3( 0.480000,  0.831384, 0.84),
+		float3( 0.000000,  0.960000, 0.84),
+		float3(-0.480000,  0.831384, 0.84),
+		float3(-0.831384,  0.480000, 0.84),
+		float3(-0.960000,  0.000000, 0.84),
+		float3(-0.831384, -0.480000, 0.84),
+		float3(-0.480000, -0.831384, 0.84),
+		float3( 0.000000, -0.960000, 0.84),
+		float3( 0.480000, -0.831384, 0.84),
+		float3( 0.831384, -0.480000, 0.84)
+	};
+
+	float2 scale = blur_radius * texel_size;
+	float3 acc_rgb = float3(0.0, 0.0, 0.0);
+	float acc_a = 0.0;
+	float w_sum = 0.0;
+	float a_wsum = 0.0;
+	const float boost_k = bokeh_boost * 2.0;
+
+	[unroll]
+	for (int i = 0; i < 19; ++i) {
+		float4 s = sample_input_linear(v_in.uv + kIris19[i].xy * scale);
+		float lum = luma_lin(s.rgb);
+		float aperture_w = kIris19[i].z;
+		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
+		acc_rgb += s.rgb * hw;
+		w_sum += hw;
+		acc_a += s.a * aperture_w;
+		a_wsum += aperture_w;
+	}
+
+	float a = saturate(acc_a / max(a_wsum, 1e-4));
+	if (a <= 1e-5) {
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float3 premul_lin = acc_rgb / max(w_sum, 1e-4);
+	float3 straight_lin = max(premul_lin / a, 0.0);
+	float3 straight_srgb = saturate(lin_to_srgb(straight_lin));
+	return float4(straight_srgb * a, a);
+}
+
+float4 PSBokehLayer32(VertData v_in) : TARGET
+{
+	if (blur_radius <= 0.05) {
+		return image.Sample(linearClamp, v_in.uv);
+	}
+
+	const float3 kIris37[37] = {
+		float3( 0.000000,  0.000000, 1.00),
+		float3( 0.333333,  0.000000, 1.00),
+		float3( 0.166667,  0.288675, 1.00),
+		float3(-0.166667,  0.288675, 1.00),
+		float3(-0.333333,  0.000000, 1.00),
+		float3(-0.166667, -0.288675, 1.00),
+		float3( 0.166667, -0.288675, 1.00),
+		float3( 0.666667,  0.000000, 0.96),
+		float3( 0.577350,  0.333333, 0.96),
+		float3( 0.333333,  0.577350, 0.96),
+		float3( 0.000000,  0.666667, 0.96),
+		float3(-0.333333,  0.577350, 0.96),
+		float3(-0.577350,  0.333333, 0.96),
+		float3(-0.666667,  0.000000, 0.96),
+		float3(-0.577350, -0.333333, 0.96),
+		float3(-0.333333, -0.577350, 0.96),
+		float3( 0.000000, -0.666667, 0.96),
+		float3( 0.333333, -0.577350, 0.96),
+		float3( 0.577350, -0.333333, 0.96),
+		float3( 1.000000,  0.000000, 0.78),
+		float3( 0.939693,  0.342020, 0.78),
+		float3( 0.766044,  0.642788, 0.78),
+		float3( 0.500000,  0.866025, 0.78),
+		float3( 0.173648,  0.984808, 0.78),
+		float3(-0.173648,  0.984808, 0.78),
+		float3(-0.500000,  0.866025, 0.78),
+		float3(-0.766044,  0.642788, 0.78),
+		float3(-0.939693,  0.342020, 0.78),
+		float3(-1.000000,  0.000000, 0.78),
+		float3(-0.939693, -0.342020, 0.78),
+		float3(-0.766044, -0.642788, 0.78),
+		float3(-0.500000, -0.866025, 0.78),
+		float3(-0.173648, -0.984808, 0.78),
+		float3( 0.173648, -0.984808, 0.78),
+		float3( 0.500000, -0.866025, 0.78),
+		float3( 0.766044, -0.642788, 0.78),
+		float3( 0.939693, -0.342020, 0.78)
+	};
+
+	float2 scale = blur_radius * texel_size;
+	float3 acc_rgb = float3(0.0, 0.0, 0.0);
+	float acc_a = 0.0;
+	float w_sum = 0.0;
+	float a_wsum = 0.0;
+	const float boost_k = bokeh_boost * 2.2;
+
+	[unroll]
+	for (int i = 0; i < 37; ++i) {
+		float4 s = sample_input_linear(v_in.uv + kIris37[i].xy * scale);
+		float lum = luma_lin(s.rgb);
+		float aperture_w = kIris37[i].z;
+		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
+		acc_rgb += s.rgb * hw;
+		w_sum += hw;
+		acc_a += s.a * aperture_w;
+		a_wsum += aperture_w;
+	}
+
+	float a = saturate(acc_a / max(a_wsum, 1e-4));
+	if (a <= 1e-5) {
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float3 premul_lin = acc_rgb / max(w_sum, 1e-4);
+	float3 straight_lin = max(premul_lin / a, 0.0);
+	float3 straight_srgb = saturate(lin_to_srgb(straight_lin));
+	return float4(straight_srgb * a, a);
+}
+
+technique IrisPreDown
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSIrisPreDown(v_in);
+	}
+}
+
+technique BokehDisk16
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBokehDisk16(v_in);
+	}
+}
+
+technique BokehDisk32
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBokehDisk32(v_in);
+	}
+}
+
+technique BgEnvDown
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBgEnvDown(v_in);
+	}
+}
+
+technique IrisLayerPre
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSIrisLayerPre(v_in);
+	}
+}
+
+technique BokehLayer16
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBokehLayer16(v_in);
+	}
+}
+
+technique BokehLayer32
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSBokehLayer32(v_in);
+	}
+}

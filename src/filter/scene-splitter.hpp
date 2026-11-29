@@ -71,8 +71,8 @@ public:
 	bool capture_scene_buckets(obs_source_t *filter_context, uint32_t width, uint32_t height,
 				   const FastStringSet &character_set, const FastStringSet &fx_bypass_set,
 				   const FastStringSet &blur_bypass_set, const FastBlurMap &layer_blur_map,
-				   float global_bg_blur, float global_fg_blur, float bg_bokeh_boost,
-				   float fg_bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff,
+				   const FastBlurMap &layer_exposure_map, float global_bg_blur, float global_fg_blur,
+				   float bg_bokeh_boost, float fg_bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff,
 				   SceneBucketTextures &out_buckets);
 
 	bool capture_single_source(obs_source_t *filter_context, uint32_t width, uint32_t height,
@@ -116,13 +116,17 @@ private:
 	void clear_and_render_items(LazyRT &target_slot, uint32_t width, uint32_t height,
 				    const std::vector<obs_sceneitem_t *> &items, bool scene_resized,
 				    const FastStringSet &blur_bypass_set, const FastBlurMap &layer_blur_map,
-				    float fallback_global_blur, float bokeh_boost, int quality_tier,
-				    gs_effect_t *bokeh_eff);
-	void render_scene_item(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h);
+				    const FastBlurMap &layer_exposure_map, float fallback_global_blur,
+				    float bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff);
+	void render_scene_item(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h,
+			       bool force_normal_blend = false);
 	void render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h, float blur_px,
-					  float bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff);
+					  float exposure_ev, float bokeh_boost, int quality_tier,
+					  gs_effect_t *bokeh_eff);
+	void render_scene_item_with_exposure(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h,
+					     float exposure_ev, gs_effect_t *bokeh_eff);
 	void render_item_via_texrender(obs_sceneitem_t *item, obs_source_t *src, const obs_sceneitem_crop &crop,
-				       uint32_t canvas_w, uint32_t canvas_h);
+				       uint32_t canvas_w, uint32_t canvas_h, bool force_normal_blend = false);
 
 	LazyRT bg_rt_;
 	LazyRT bg_bypass_rt_;
@@ -148,6 +152,7 @@ private:
 	gs_eparam_t *bokeh_p_blur_radius_ = nullptr;
 	gs_eparam_t *bokeh_p_bokeh_boost_ = nullptr;
 	gs_eparam_t *bokeh_p_input_is_srgb_ = nullptr;
+	gs_eparam_t *bokeh_p_layer_exposure_ev_ = nullptr;
 	gs_eparam_t *def_p_image_ = nullptr;
 
 	std::unordered_map<int64_t, std::pair<uint32_t, uint32_t>> cached_item_sizes_;

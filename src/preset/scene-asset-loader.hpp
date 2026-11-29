@@ -21,8 +21,9 @@ struct SceneAssetApplyReport {
 	int created_bg = 0;
 	int created_fg = 0;
 	int created_ui = 0;
-	std::unordered_map<std::string, float> applied_blurs; // OBS source name -> custom blur px
-	std::vector<std::string> applied_ui_names;            // OBS source names to mark as UI bypass
+	std::unordered_map<std::string, float> applied_blurs;     // OBS source name -> custom blur px
+	std::unordered_map<std::string, float> applied_exposures; // OBS source name -> custom brightness EV
+	std::vector<std::string> applied_ui_names;                // OBS source names to mark as UI bypass
 	std::string error_message;
 };
 

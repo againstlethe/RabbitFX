@@ -86,6 +86,7 @@ void set_obs_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "ui_bypass_sources", d.ui_bypass_sources.c_str());
 	obs_data_set_default_string(s, "blur_bypass_sources", d.blur_bypass_sources.c_str());
 	obs_data_set_default_string(s, "layer_blur_overrides", d.layer_blur_overrides.c_str());
+	obs_data_set_default_string(s, "layer_exposure_overrides", d.layer_exposure_overrides.c_str());
 	obs_data_set_default_double(s, "master_strength", d.master_strength);
 	obs_data_set_default_int(s, "quality_tier", d.quality_tier);
 	obs_data_set_default_bool(s, "ab_compare_enabled", d.ab_compare_enabled);
@@ -251,6 +252,8 @@ FxParams load_from_obs_data(obs_data_t *s)
 	}
 	const char *lb = obs_data_get_string(s, "layer_blur_overrides");
 	p.layer_blur_overrides = lb ? lb : "";
+	const char *le = obs_data_get_string(s, "layer_exposure_overrides");
+	p.layer_exposure_overrides = le ? le : "";
 	p.master_strength = static_cast<float>(obs_data_get_double(s, "master_strength"));
 	p.quality_tier = static_cast<int>(obs_data_get_int(s, "quality_tier"));
 	p.ab_compare_enabled = obs_data_get_bool(s, "ab_compare_enabled");
@@ -412,6 +415,7 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	obs_data_set_string(s, "ui_bypass_sources", p.ui_bypass_sources.c_str());
 	obs_data_set_string(s, "blur_bypass_sources", p.blur_bypass_sources.c_str());
 	obs_data_set_string(s, "layer_blur_overrides", p.layer_blur_overrides.c_str());
+	obs_data_set_string(s, "layer_exposure_overrides", p.layer_exposure_overrides.c_str());
 	obs_data_set_double(s, "master_strength", p.master_strength);
 	obs_data_set_int(s, "quality_tier", p.quality_tier);
 	obs_data_set_bool(s, "ab_compare_enabled", p.ab_compare_enabled);
@@ -563,6 +567,7 @@ FxParams make_neutral_reset_params()
 	FxParams p{};
 	p.active_preset_id.clear();
 	p.layer_blur_overrides.clear();
+	p.layer_exposure_overrides.clear();
 	p.master_strength = 1.0f;
 
 	p.char_exposure = 0.0f;
@@ -873,6 +878,48 @@ std::string serialize_layer_blur_map(const std::unordered_map<std::string, float
 	for (const auto &kv : map) {
 		if (!kv.first.empty() && kv.second > 0.001f)
 			items.emplace_back(kv.first, kv.second);
+	}
+	std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	std::ostringstream oss;
+	for (size_t i = 0; i < items.size(); ++i) {
+		if (i > 0)
+			oss << "\n";
+		oss << items[i].first << "=" << items[i].second;
+	}
+	return oss.str();
+}
+
+std::unordered_map<std::string, float> parse_layer_exposure_map(const std::string &raw)
+{
+	std::unordered_map<std::string, float> out;
+	std::stringstream ss(raw);
+	std::string line;
+	while (std::getline(ss, line)) {
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.pop_back();
+		size_t eq = line.rfind('=');
+		if (eq == std::string::npos || eq == 0)
+			continue;
+		std::string name = line.substr(0, eq);
+		std::string val_s = line.substr(eq + 1);
+		try {
+			float v = std::stof(val_s);
+			if (std::isfinite(v) && std::abs(v) > 0.005f) {
+				out[name] = std::clamp(v, -3.0f, 2.0f);
+			}
+		} catch (...) {
+		}
+	}
+	return out;
+}
+
+std::string serialize_layer_exposure_map(const std::unordered_map<std::string, float> &map)
+{
+	std::vector<std::pair<std::string, float>> items;
+	items.reserve(map.size());
+	for (const auto &kv : map) {
+		if (!kv.first.empty() && std::isfinite(kv.second) && std::abs(kv.second) > 0.005f)
+			items.emplace_back(kv.first, std::clamp(kv.second, -3.0f, 2.0f));
 	}
 	std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 	std::ostringstream oss;

@@ -281,6 +281,7 @@ void PresetStudioDialog::syncRowsToLayers()
 		L.fit = rw.fit_combo->currentData().toString().toStdString();
 		L.blend = rw.blend_combo->currentData().toString().toStdString();
 		L.blur = static_cast<float>(rw.blur_spin->value());
+		L.brightness = rw.bright_spin ? static_cast<float>(rw.bright_spin->value()) : 0.0f;
 		L.loop = rw.loop_toggle->isChecked();
 
 		QString src = rw.source_edit->text().trimmed();
@@ -488,6 +489,18 @@ void PresetStudioDialog::rebuildLayerList()
 		blur_spin->setToolTip(LQ("单独为该图层预设的镜头散景模糊半径（0 = 保持清晰）",
 					 "Per-layer optical aperture blur radius (0 = sharp)"));
 
+		auto *br_lbl = new QLabel(LQ("明暗", "Light"));
+		br_lbl->setStyleSheet("color: #94A3B8; font-size: 11px;");
+		auto *bright_spin = new StudioNoWheelSpin();
+		bright_spin->setRange(-3.0, 2.0);
+		bright_spin->setDecimals(2);
+		bright_spin->setSingleStep(0.1);
+		bright_spin->setSuffix(" EV");
+		bright_spin->setFixedWidth(70);
+		bright_spin->setValue(std::clamp(static_cast<double>(L.brightness), -3.0, 2.0));
+		bright_spin->setToolTip(LQ("单独为该图层预设的明暗曝光（0.00 EV = 原始亮度）",
+					   "Per-layer brightness exposure (0.00 EV = original)"));
+
 		auto *lp_lbl = new QLabel(LQ("循环", "Loop"));
 		lp_lbl->setStyleSheet("color: #94A3B8; font-size: 11px;");
 		auto *loop_sw = new PillToggleSwitch();
@@ -499,13 +512,15 @@ void PresetStudioDialog::rebuildLayerList()
 		r3->addWidget(blend_cb);
 		r3->addWidget(bl_lbl);
 		r3->addWidget(blur_spin);
+		r3->addWidget(br_lbl);
+		r3->addWidget(bright_spin);
 		r3->addWidget(lp_lbl);
 		r3->addWidget(loop_sw);
 		clay->addLayout(r3);
 
 		rows_layout_->addWidget(card);
-		row_widgets_.push_back(
-			{card, idx_lbl, src_badge, name_edit, place_cb, src_edit, type_cb, fit_cb, blend_cb, blur_spin, loop_sw});
+		row_widgets_.push_back({card, idx_lbl, src_badge, name_edit, place_cb, src_edit, type_cb, fit_cb,
+					blend_cb, blur_spin, bright_spin, loop_sw});
 		updateRowSourceBadge(i);
 
 		connect(src_edit, &QLineEdit::textChanged, this, [this, i](const QString &) { updateRowSourceBadge(i); });

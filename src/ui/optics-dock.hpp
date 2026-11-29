@@ -88,6 +88,8 @@ private:
 		QPushButton *blur_bypass_btn = nullptr; // 免模糊（跳过背景/前景全局虚化及单层模糊）
 		QSlider *blur_slider = nullptr;
 		QDoubleSpinBox *blur_spin = nullptr;
+		QSlider *bright_slider = nullptr;
+		QDoubleSpinBox *bright_spin = nullptr;
 	};
 
 	void buildUi();
@@ -132,10 +134,17 @@ private:
 	void onClearLutClicked();
 	void onLayerSelectionChanged();
 	void onLayerBlurChanged();
+	void onLayerExposureChanged();
 	void onClearAllLayerBlurs();
+	void onClearAllLayerExposures();
 	void onQuickCharComboChanged(int idx);
 	void onToggleLanguageClicked();
 	void syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget = nullptr);
+
+	float defaultValueForFloatRow(size_t idx) const;
+	void resetFloatSliderToDefault(size_t idx);
+	void resetLayerBlurToDefault(size_t row_idx);
+	void resetLayerExposureToDefault(size_t row_idx);
 
 	// Undo / Redo history with smart continuous drag coalescing
 	void recordUndoPoint();
@@ -147,6 +156,7 @@ private:
 	void *active_handle_ = nullptr;
 	FxParams working_params_;
 	bool syncing_ui_ = false;
+	bool neutral_baseline_ = false;
 
 	std::vector<FxParams> undo_stack_;
 	std::vector<FxParams> redo_stack_;

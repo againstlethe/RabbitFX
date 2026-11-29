@@ -28,6 +28,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <cmath>
 
 namespace ovfx {
 
@@ -84,6 +85,7 @@ PresetAssetLayer parse_asset_layer_json(const QJsonObject &o, const QString &pre
 	L.loop = o.value("loop").toBool(true);
 	L.visible = o.value("visible").toBool(true);
 	L.blur = static_cast<float>(o.value("blur").toDouble(0.0));
+	L.brightness = static_cast<float>(o.value("brightness").toDouble(o.value("exposure").toDouble(0.0)));
 	L.pos_x = static_cast<float>(o.value("pos_x").toDouble(0.5));
 	L.pos_y = static_cast<float>(o.value("pos_y").toDouble(0.5));
 	L.scale_x = static_cast<float>(o.value("scale_x").toDouble(1.0));
@@ -125,6 +127,8 @@ QJsonObject asset_layer_to_json(const PresetAssetLayer &L, const QString &preset
 	o["loop"] = L.loop;
 	o["visible"] = L.visible;
 	o["blur"] = static_cast<double>(L.blur);
+	if (std::abs(L.brightness) > 0.005f)
+		o["brightness"] = static_cast<double>(L.brightness);
 	if (L.fit == "none") {
 		o["pos_x"] = static_cast<double>(L.pos_x);
 		o["pos_y"] = static_cast<double>(L.pos_y);

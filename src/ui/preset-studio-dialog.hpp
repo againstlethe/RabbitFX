@@ -56,6 +56,7 @@ private:
 		QComboBox *fit_combo = nullptr;
 		QComboBox *blend_combo = nullptr;
 		QDoubleSpinBox *blur_spin = nullptr;
+		QDoubleSpinBox *bright_spin = nullptr;
 		PillToggleSwitch *loop_toggle = nullptr;
 	};
 

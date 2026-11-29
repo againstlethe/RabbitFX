@@ -39,9 +39,9 @@ void notify_registry_changed()
 
 // Detects true no-op state (master_strength == 0 or clean neutral reset with no per-layer blurs)
 // so OBS can skip the entire filter at 0.00ms GPU & 0% CPU and reclaim unused VRAM!
-bool compute_is_passthrough(const FxParams &p, bool has_layer_blurs)
+bool compute_is_passthrough(const FxParams &p, bool has_layer_overrides)
 {
-	if (p.ab_compare_enabled || has_layer_blurs)
+	if (p.ab_compare_enabled || has_layer_overrides)
 		return false;
 	if (p.master_strength <= 0.001f)
 		return true;
@@ -153,6 +153,7 @@ bool on_preset_prop_changed(obs_properties_t *, obs_property_t *, obs_data_t *se
 	next.ui_bypass_sources = cur.ui_bypass_sources;
 	next.blur_bypass_sources = cur.blur_bypass_sources;
 	next.layer_blur_overrides = cur.layer_blur_overrides;
+	next.layer_exposure_overrides = cur.layer_exposure_overrides;
 	next.quality_tier = cur.quality_tier;
 	next.ab_compare_enabled = cur.ab_compare_enabled;
 	next.ab_split_pos = cur.ab_split_pos;
@@ -299,7 +300,14 @@ void AnimeFilter::refresh_render_caches_if_needed()
 		for (auto &kv : parse_layer_blur_map(cached_blur_str_))
 			cached_blur_map_.emplace(kv.first, kv.second);
 	}
-	cached_is_passthrough_ = compute_is_passthrough(render_params_, !cached_blur_map_.empty());
+	if (cached_exposure_str_ != render_params_.layer_exposure_overrides) {
+		cached_exposure_str_ = render_params_.layer_exposure_overrides;
+		cached_exposure_map_.clear();
+		for (auto &kv : parse_layer_exposure_map(cached_exposure_str_))
+			cached_exposure_map_.emplace(kv.first, kv.second);
+	}
+	cached_is_passthrough_ =
+		compute_is_passthrough(render_params_, !cached_blur_map_.empty() || !cached_exposure_map_.empty());
 }
 
 void AnimeFilter::video_render(gs_effect_t *effect)
@@ -345,9 +353,10 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 	const float global_bg_blur = p.depth_enabled ? p.bg_blur_radius : 0.0f;
 	const float global_fg_blur = p.depth_enabled ? p.fg_blur_radius : 0.0f;
 	bool split_ok = splitter_.capture_scene_buckets(context_, cx, cy, cached_char_set_, cached_ui_set_,
-							cached_blur_bypass_set_, cached_blur_map_, global_bg_blur,
-							global_fg_blur, p.bg_bokeh_boost, p.fg_bokeh_boost,
-							p.quality_tier, graph_.bokeh_effect(), buckets);
+							cached_blur_bypass_set_, cached_blur_map_,
+							cached_exposure_map_, global_bg_blur, global_fg_blur,
+							p.bg_bokeh_boost, p.fg_bokeh_boost, p.quality_tier,
+							graph_.bokeh_effect(), buckets);
 	if (!split_ok) {
 		if (!splitter_.capture_single_source(context_, cx, cy, buckets)) {
 			obs_source_skip_video_filter(context_);

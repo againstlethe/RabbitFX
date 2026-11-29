@@ -34,9 +34,9 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 | 版本 | 安装包文件名 | 默认界面语言 | 实时热切换 |
 | :--- | :--- | :--- | :--- |
-| **简体中文版** | `RabbitFX-v1.0.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
-| **English Edition（英文版）** | `RabbitFX-v1.0.0-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
-| **免安装便携包 (中英双语)** | `RabbitFX-v1.0.0-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
+| **简体中文版** | `RabbitFX-v1.1.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
+| **English Edition（英文版）** | `RabbitFX-v1.1.0-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
+| **免安装便携包 (中英双语)** | `RabbitFX-v1.1.0-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
 
 您的语言偏好会自动持久化保存至 `%LOCALAPPDATA%\rabbitfx\language.txt`，下次打开 OBS 自动沿用。
 
@@ -46,10 +46,11 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 - **零外部软件 · 自动场景智能分层**
   将 **`RabbitFX（动画摄影滤镜）`** 挂载到任意 OBS 场景，在工作台勾选您的虚拟形象/角色源，插件即在 GPU 上自动将画面拆分为：
-  - **背景层 (BG)**（角色下方）：圆形光圈光学散景景深、背景落地投影（落ち影）、空气透视薄雾、环境色贴图、单图层独立虚化
+  - **背景层 (BG)**（角色下方）：圆形光圈光学散景景深、背景落地投影（落ち影）、空气透视薄雾、环境色贴图、单图层独立虚化与明暗
   - **角色层 (Character)**（选中主体）：100% 锐利对焦 + 背景采样环境光包裹、定向轮廓边缘光（支持边缘柔化与不透明度精细调节）、自动色迹线融合、暗部黑位提亮、人脸/白发清晰度保护
   - **前景层 (FG)**（角色上方）：独立前景散景虚化与 2.5D 呼吸视差
-  - **分层精细豁免**：
+  - **逐图层精细控制 & 分层豁免**：
+    - **单图层独立模糊 & 明暗调节（`-3.00 ~ +2.00 EV`）**：任意背景、角色、前景或叠加图层均可独立调节镜头光圈模糊与物理线性空间明暗，完整保留各层 OBS 混合模式
     - **免特效层 (UI / HUD)**：弹幕、礼物栏、角标等完全绕过调色、辉光与镜头畸变，保持 100% 原始清晰
     - **仅保持清晰层 (Sharp Focus)**：指定道具/前景不参与景深虚化，但仍与场景共享统一影调与打光
 - **16-bit 线性 HDR 多通道渲染管线 (`GS_RGBA16F`)**
@@ -59,7 +60,7 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
   - 中心保护径向色散、光学 $\cos^4$ 染色暗角、防色带胶片颗粒、特种镜头滤镜（CRT / 鱼眼 / 故障 / VHS / 全息）、电影级高光柔和滚降，并原生支持 **Adobe `.cube` 3D LUT**
 - **原生 Qt6 摄影工作台 & 一键智能融合**
   - 实时 GPU 画面分析器（**一键智能融合**），自动采样当前背景与角色明暗色温，一键生成自然融合的摄影参数
-  - 完整撤销/重做（`Ctrl+Z`）、一键复位、丝滑**预设过渡动画**、实时 **A/B 分屏滑杆对比**、GPU 渲染耗时实时监控
+  - 完整撤销/重做（`Ctrl+Z`）、**双击任意滑动条一键恢复默认值**、一键复位、丝滑**预设过渡动画**、实时 **A/B 分屏滑杆对比**、GPU 渲染耗时实时监控
   - 顶部常驻 **`中文 / EN`** 热切换按钮，所有面板、提示与对话框即时切换
 - **开源核心 + 云端多图层预设生态**
   - 内置可视化 **多图层场景预设制作工坊**，支持导出包含本地或 S3 / R2 / CDN 背景、前景、UI 层的 `.ovfxpreset` / `.rfxpreset` 预设（WinHTTP 异步拉取、SHA-256 校验与 `%LOCALAPPDATA%\rabbitfx\cache\` 永久本地缓存），详见 [docs/PRESET_PACK_SPEC.md](docs/PRESET_PACK_SPEC.md)。
@@ -72,8 +73,8 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 ### 方式一：独立一键安装程序（推荐）
 
 1. 前往 [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest) 下载对应语言版本：
-   - **简体中文版**：`RabbitFX-v1.0.0-Setup-x64-zh-CN.exe`
-   - **English Edition（英文版）**：`RabbitFX-v1.0.0-Setup-x64-en-US.exe`
+   - **简体中文版**：`RabbitFX-v1.1.0-Setup-x64-zh-CN.exe`
+   - **English Edition（英文版）**：`RabbitFX-v1.1.0-Setup-x64-en-US.exe`
 2. 双击运行安装器：自动检测 OBS Studio 路径、支持一键 **关闭 OBS** / **启动 OBS**，静默安装至 `C:\ProgramData\obs-studio\plugins\rabbitfx\`，并注册标准 Windows 卸载项。
 3. 启动 OBS Studio：
    1. 顶部菜单打开 **停靠窗口 → RabbitFX 摄影工作台**（英文界面为 **Docks → RabbitFX Workbench**）。
@@ -82,7 +83,7 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 ### 方式二：免安装便携包手动部署
 
-下载 `RabbitFX-v1.0.0-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
+下载 `RabbitFX-v1.1.0-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -125,8 +126,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 安装包将生成于 `dist/` 目录：
-- `dist/RabbitFX-v1.0.0-Setup-x64-zh-CN.exe`
-- `dist/RabbitFX-v1.0.0-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.1.0-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.1.0-Setup-x64-en-US.exe`
 
 ---
 

@@ -28,6 +28,7 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QShortcut>
@@ -47,6 +48,7 @@ OpticsDock *g_dock_instance = nullptr;
 
 // Prevent mouse wheel from accidentally nudging sliders/combos while scrolling the dock;
 // ignoring the wheel event lets the parent QScrollArea scroll smoothly instead.
+// Supports left double-click anywhere on the track or handle to reset to default cleanly.
 class NoWheelSlider : public QSlider {
 public:
 	explicit NoWheelSlider(Qt::Orientation orientation, QWidget *parent = nullptr) : QSlider(orientation, parent)
@@ -54,8 +56,45 @@ public:
 		setFocusPolicy(Qt::ClickFocus);
 	}
 
+	void setResetCallback(std::function<void()> cb) { reset_cb_ = std::move(cb); }
+
 protected:
 	void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+
+	void mouseDoubleClickEvent(QMouseEvent *event) override
+	{
+		if (event->button() == Qt::LeftButton && reset_cb_) {
+			ignore_until_release_ = true;
+			setSliderDown(false);
+			reset_cb_();
+			event->accept();
+			return;
+		}
+		QSlider::mouseDoubleClickEvent(event);
+	}
+
+	void mouseMoveEvent(QMouseEvent *event) override
+	{
+		if (ignore_until_release_) {
+			event->accept();
+			return;
+		}
+		QSlider::mouseMoveEvent(event);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *event) override
+	{
+		if (ignore_until_release_) {
+			ignore_until_release_ = false;
+			event->accept();
+			return;
+		}
+		QSlider::mouseReleaseEvent(event);
+	}
+
+private:
+	std::function<void()> reset_cb_;
+	bool ignore_until_release_ = false;
 };
 
 class NoWheelComboBox : public QComboBox {
@@ -1441,8 +1480,8 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 
 	auto *layer_card = new StudioCard(
 		LQ("📑 图层管理", "📑 Scene Layers"),
-		LQ("每层都能单独调光圈模糊；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰，弹幕建议两项都点亮。",
-		   "Set per-layer aperture blur or toggle tags: Char = subject, No FX = bypass grading/FX, Sharp = bypass blur (enable both for chat)."));
+		LQ("每层都能单独调光圈模糊和明暗曝光（双击滑条回默认）；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰，弹幕建议两项都点亮。",
+		   "Set per-layer aperture blur & brightness (double-click any slider to reset). Tags: Char = subject, No FX = bypass grading/FX, Sharp = bypass blur (enable both for chat)."));
 	auto *llay = layer_card->bodyLayout();
 
 	layer_cards_host_ = new QWidget();
@@ -1454,20 +1493,33 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 
 	auto *btn_row = new QHBoxLayout();
 	btn_row->setSpacing(5);
-	auto *refresh_layers_btn = new QPushButton(LQ("↻ 重扫图层", "↻ Rescan Layers"));
+	auto *refresh_layers_btn = new QPushButton(LQ("↻ 重扫", "↻ Scan"));
 	refresh_layers_btn->setFixedHeight(28);
 	refresh_layers_btn->setMinimumWidth(0);
 	refresh_layers_btn->setCursor(Qt::PointingHandCursor);
-	auto *clear_blur_btn = new QPushButton(LQ("🧹 清零模糊", "🧹 Clear Blurs"));
+	refresh_layers_btn->setToolTip(LQ("重新扫描当前 OBS 场景的所有图层", "Rescan all layers in the active OBS scene"));
+
+	auto *clear_blur_btn = new QPushButton(LQ("🧹 清模糊", "🧹 Clear Blur"));
 	clear_blur_btn->setFixedHeight(28);
 	clear_blur_btn->setMinimumWidth(0);
 	clear_blur_btn->setCursor(Qt::PointingHandCursor);
+	clear_blur_btn->setToolTip(LQ("一键把所有图层的单独模糊清零", "Reset all per-layer blur overrides to 0"));
+
+	auto *clear_bright_btn = new QPushButton(LQ("☀ 清明暗", "☀ Reset Light"));
+	clear_bright_btn->setFixedHeight(28);
+	clear_bright_btn->setMinimumWidth(0);
+	clear_bright_btn->setCursor(Qt::PointingHandCursor);
+	clear_bright_btn->setToolTip(LQ("一键把所有图层的单独明暗恢复为 0.00 EV",
+					"Reset all per-layer brightness overrides to 0.00 EV"));
+
 	btn_row->addWidget(refresh_layers_btn, 1);
 	btn_row->addWidget(clear_blur_btn, 1);
+	btn_row->addWidget(clear_bright_btn, 1);
 	llay->addLayout(btn_row);
 
 	connect(refresh_layers_btn, &QPushButton::clicked, this, &OpticsDock::refreshSceneItems);
 	connect(clear_blur_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerBlurs);
+	connect(clear_bright_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerExposures);
 	lay->addWidget(layer_card);
 
 	auto *perf_card = new StudioCard(
@@ -1575,10 +1627,13 @@ void OpticsDock::addFloatSlider(QVBoxLayout *layout, const QString &label, float
 	slider->setMinimumWidth(0);
 	slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
+	const QString dbl_tip = LQ("双击滑动条恢复默认值", "Double-click slider to reset to default");
 	if (!tooltip.isEmpty()) {
 		lbl->setToolTip(tooltip);
-		slider->setToolTip(tooltip);
+		slider->setToolTip(tooltip + "\n（" + dbl_tip + "）");
 		spin->setToolTip(tooltip + LQ("\n（点这里可直接输数字，按回车生效）", "\n(Click to type exact number & press Enter)"));
+	} else {
+		slider->setToolTip(dbl_tip);
 	}
 
 	box->addLayout(top);
@@ -1590,6 +1645,8 @@ void OpticsDock::addFloatSlider(QVBoxLayout *layout, const QString &label, float
 	FloatRow fr{slider, spin, min_v, max_v, decimals, suffix, std::move(getter), std::move(setter)};
 	size_t idx = float_rows_.size();
 	float_rows_.push_back(std::move(fr));
+
+	slider->setResetCallback([this, idx]() { resetFloatSliderToDefault(idx); });
 
 	connect(slider, &QSlider::valueChanged, this, [this, idx](int raw) {
 		const auto &r = float_rows_[idx];
@@ -1842,17 +1899,20 @@ void OpticsDock::onPresetCardClicked(const QString &preset_id)
 	FxParams next = entry->params;
 	next.character_sources = working_params_.character_sources;
 	if (auto_assets) {
-		// Preserve user's own bypasses & per-layer blurs while clearing stale [OVFX] managed entries
+		// Preserve user's own bypasses, per-layer blurs & exposures while clearing stale [OVFX] managed entries
 		auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
 		auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
 		auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
+		auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(working_params_.layer_exposure_overrides));
 		next.ui_bypass_sources = join_source_list(clean_uis);
 		next.blur_bypass_sources = join_source_list(clean_blurbyp);
 		next.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
+		next.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
 	} else {
 		next.ui_bypass_sources = working_params_.ui_bypass_sources;
 		next.blur_bypass_sources = working_params_.blur_bypass_sources;
 		next.layer_blur_overrides = working_params_.layer_blur_overrides;
+		next.layer_exposure_overrides = working_params_.layer_exposure_overrides;
 	}
 	next.quality_tier = working_params_.quality_tier;
 	next.ab_compare_enabled = working_params_.ab_compare_enabled;
@@ -1860,6 +1920,7 @@ void OpticsDock::onPresetCardClicked(const QString &preset_id)
 	next.morph_duration = working_params_.morph_duration;
 	next.active_preset_id = entry->id;
 
+	neutral_baseline_ = false;
 	working_params_ = next;
 	syncWidgetsFromParams(working_params_);
 	pushUiParamsToFilter(true, true);
@@ -1958,7 +2019,7 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 						return;
 					}
 
-					// Merge preset-defined per-layer blurs & UI bypasses cleanly without clobbering user items
+					// Merge preset-defined per-layer blurs, exposures & UI bypasses cleanly without clobbering user items
 					auto merged_blurs = strip_managed_blurs(parse_layer_blur_map(
 						g_dock_instance->working_params_.layer_blur_overrides));
 					for (const auto &kv : rep.applied_blurs) {
@@ -1966,6 +2027,14 @@ void OpticsDock::startLoadPresetAssets(const PresetEntry &entry)
 					}
 					g_dock_instance->working_params_.layer_blur_overrides =
 						serialize_layer_blur_map(merged_blurs);
+
+					auto merged_exps = strip_managed_blurs(parse_layer_exposure_map(
+						g_dock_instance->working_params_.layer_exposure_overrides));
+					for (const auto &kv : rep.applied_exposures) {
+						merged_exps[kv.first] = kv.second;
+					}
+					g_dock_instance->working_params_.layer_exposure_overrides =
+						serialize_layer_exposure_map(merged_exps);
 
 					auto user_blurbyp = strip_managed_names(
 						split_source_list(g_dock_instance->working_params_.blur_bypass_sources));
@@ -2011,9 +2080,11 @@ void OpticsDock::onClearManagedLayersClicked()
 	auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
 	auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
 	auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
+	auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(working_params_.layer_exposure_overrides));
 	working_params_.ui_bypass_sources = join_source_list(clean_uis);
 	working_params_.blur_bypass_sources = join_source_list(clean_blurbyp);
 	working_params_.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
+	working_params_.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
 	pushUiParamsToFilter(false, true);
 	refreshSceneItems();
 
@@ -2167,6 +2238,7 @@ void OpticsDock::refreshSceneItems()
 		auto ui_sel = split_source_list(working_params_.ui_bypass_sources);
 		auto blur_byp_sel = split_source_list(working_params_.blur_bypass_sources);
 		auto blur_map = parse_layer_blur_map(working_params_.layer_blur_overrides);
+		auto exposure_map = parse_layer_exposure_map(working_params_.layer_exposure_overrides);
 
 		auto contains = [](const std::vector<std::string> &v, const std::string &s) {
 			return std::find(v.begin(), v.end(), s) != v.end();
@@ -2238,20 +2310,22 @@ void OpticsDock::refreshSceneItems()
 			top->addWidget(blur_bypass_btn);
 			rlay->addLayout(top);
 
-			// Bottom line: Per-layer optical lens bokeh blur slider + direct editable numeric box
+			// Row 2: Per-layer optical lens bokeh blur slider + direct editable numeric box
+			const int sub_lbl_w = is_en() ? 32 : 28;
 			auto *bot = new QHBoxLayout();
 			bot->setContentsMargins(0, 0, 0, 0);
 			bot->setSpacing(6);
 
 			auto *bl_lbl = new QLabel(LQ("模糊", "Blur"));
+			bl_lbl->setFixedWidth(sub_lbl_w);
 			bl_lbl->setStyleSheet("color: #8B95AB; font-size: 11px; background: transparent;");
 
 			auto *bl_slider = new NoWheelSlider(Qt::Horizontal);
 			bl_slider->setRange(0, 360); // 0.0 .. 36.0 px (0.1 precision)
 			bl_slider->setMinimumWidth(0);
 			bl_slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-			bl_slider->setToolTip(LQ("单独为该图层设置光学镜头散景模糊半径（px）",
-						 "Per-layer optical aperture blur radius (px)"));
+			bl_slider->setToolTip(LQ("单独为该图层设置光学镜头散景模糊半径（双击恢复 0.0 px）",
+						 "Per-layer optical aperture blur radius (double-click to reset to 0.0 px)"));
 
 			auto *bl_spin = new NoWheelDoubleSpinBox();
 			bl_spin->setRange(0.0, 36.0);
@@ -2259,7 +2333,7 @@ void OpticsDock::refreshSceneItems()
 			bl_spin->setSingleStep(0.5);
 			bl_spin->setSuffix(" px");
 			bl_spin->setMaximumWidth(68);
-			bl_spin->setMinimumWidth(52);
+			bl_spin->setMinimumWidth(56);
 
 			float cur_blur = 0.0f;
 			auto bit = blur_map.find(it->name);
@@ -2275,10 +2349,50 @@ void OpticsDock::refreshSceneItems()
 			bot->addWidget(bl_spin);
 			rlay->addLayout(bot);
 
+			// Row 3: Per-layer physical linear brightness (EV) slider + direct editable numeric box
+			auto *br_row = new QHBoxLayout();
+			br_row->setContentsMargins(0, 0, 0, 0);
+			br_row->setSpacing(6);
+
+			auto *br_lbl = new QLabel(LQ("明暗", "Light"));
+			br_lbl->setFixedWidth(sub_lbl_w);
+			br_lbl->setStyleSheet("color: #8B95AB; font-size: 11px; background: transparent;");
+
+			auto *br_slider = new NoWheelSlider(Qt::Horizontal);
+			br_slider->setRange(-300, 200); // -3.00 .. +2.00 EV (0.01 precision)
+			br_slider->setMinimumWidth(0);
+			br_slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+			br_slider->setToolTip(LQ("单独调节该图层的明暗曝光，向左压暗、向右提亮（双击恢复 0.00 EV）",
+						 "Adjust this layer's brightness independently (double-click to reset to 0.00 EV)"));
+
+			auto *br_spin = new NoWheelDoubleSpinBox();
+			br_spin->setRange(-3.0, 2.0);
+			br_spin->setDecimals(2);
+			br_spin->setSingleStep(0.05);
+			br_spin->setSuffix(" EV");
+			br_spin->setMaximumWidth(68);
+			br_spin->setMinimumWidth(56);
+
+			float cur_ev = 0.0f;
+			auto eit = exposure_map.find(it->name);
+			if (eit != exposure_map.end())
+				cur_ev = std::clamp(eit->second, -3.0f, 2.0f);
+			br_slider->setValue(static_cast<int>(std::lround(cur_ev * 100.0f)));
+			br_spin->setValue(static_cast<double>(cur_ev));
+
+			br_row->addWidget(br_lbl);
+			br_row->addWidget(br_slider, 1);
+			br_row->addWidget(br_spin);
+			rlay->addLayout(br_row);
+
 			layer_cards_layout_->addWidget(row_card);
 
 			size_t row_idx = layer_rows_.size();
-			layer_rows_.push_back({it->name, char_btn, ui_btn, blur_bypass_btn, bl_slider, bl_spin});
+			layer_rows_.push_back(
+				{it->name, char_btn, ui_btn, blur_bypass_btn, bl_slider, bl_spin, br_slider, br_spin});
+
+			bl_slider->setResetCallback([this, row_idx]() { resetLayerBlurToDefault(row_idx); });
+			br_slider->setResetCallback([this, row_idx]() { resetLayerExposureToDefault(row_idx); });
 
 			connect(char_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
 			connect(ui_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
@@ -2304,6 +2418,28 @@ void OpticsDock::refreshSceneItems()
 						static_cast<int>(std::lround(dv * 10.0)));
 					syncing_ui_ = false;
 					onLayerBlurChanged();
+				});
+
+			connect(br_slider, &QSlider::valueChanged, this, [this, row_idx](int raw) {
+				if (syncing_ui_ || row_idx >= layer_rows_.size())
+					return;
+				beginContinuousUndo();
+				double val = static_cast<double>(raw) / 100.0;
+				syncing_ui_ = true;
+				layer_rows_[row_idx].bright_spin->setValue(val);
+				syncing_ui_ = false;
+				onLayerExposureChanged();
+			});
+			connect(br_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+				[this, row_idx](double dv) {
+					if (syncing_ui_ || row_idx >= layer_rows_.size())
+						return;
+					recordUndoPoint();
+					syncing_ui_ = true;
+					layer_rows_[row_idx].bright_slider->setValue(
+						static_cast<int>(std::lround(dv * 100.0)));
+					syncing_ui_ = false;
+					onLayerExposureChanged();
 				});
 		}
 
@@ -2416,7 +2552,26 @@ void OpticsDock::onLayerBlurChanged()
 			bmap[row.name] = v;
 	}
 	working_params_.layer_blur_overrides = serialize_layer_blur_map(bmap);
-	pushUiParamsToFilter(false, true);
+	pushUiParamsToFilter(false, false);
+	scheduleDebouncedPersist();
+}
+
+void OpticsDock::onLayerExposureChanged()
+{
+	if (syncing_ui_ || !active_handle_)
+		return;
+
+	std::unordered_map<std::string, float> emap;
+	for (const auto &row : layer_rows_) {
+		if (!row.bright_spin)
+			continue;
+		float v = static_cast<float>(row.bright_spin->value());
+		if (std::abs(v) > 0.005f)
+			emap[row.name] = std::clamp(v, -3.0f, 2.0f);
+	}
+	working_params_.layer_exposure_overrides = serialize_layer_exposure_map(emap);
+	pushUiParamsToFilter(false, false);
+	scheduleDebouncedPersist();
 }
 
 void OpticsDock::onClearAllLayerBlurs()
@@ -2429,6 +2584,142 @@ void OpticsDock::onClearAllLayerBlurs()
 	pushUiParamsToFilter(false, true);
 }
 
+void OpticsDock::onClearAllLayerExposures()
+{
+	if (!active_handle_)
+		return;
+	recordUndoPoint();
+	working_params_.layer_exposure_overrides.clear();
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+float OpticsDock::defaultValueForFloatRow(size_t idx) const
+{
+	if (idx >= float_rows_.size())
+		return 0.0f;
+	const auto &r = float_rows_[idx];
+	const PresetEntry *entry = working_params_.active_preset_id.empty()
+					   ? nullptr
+					   : PresetManager::instance().find_by_id(working_params_.active_preset_id);
+	if (entry) {
+		return std::clamp(r.getter(entry->params), r.min_v, r.max_v);
+	}
+	const FxParams baseline = neutral_baseline_ ? make_neutral_reset_params() : FxParams{};
+	return std::clamp(r.getter(baseline), r.min_v, r.max_v);
+}
+
+void OpticsDock::resetFloatSliderToDefault(size_t idx)
+{
+	if (syncing_ui_ || idx >= float_rows_.size())
+		return;
+	const auto &r = float_rows_[idx];
+	const float def_v = defaultValueForFloatRow(idx);
+	const float before_v = pending_undo_ ? r.getter(pending_undo_before_) : r.getter(working_params_);
+
+	if (pending_undo_) {
+		if (std::abs(before_v - def_v) < 1e-5f) {
+			// Double-click started when already at default; discard the 1st-click nudge cleanly
+			pending_undo_ = false;
+			if (undo_commit_timer_)
+				undo_commit_timer_->stop();
+			r.setter(working_params_, def_v);
+			syncWidgetsFromParams(working_params_);
+			pushUiParamsToFilter(false, true);
+			return;
+		}
+		r.setter(working_params_, def_v);
+		syncWidgetsFromParams(working_params_);
+		pushUiParamsToFilter(false, true);
+		flushPendingUndo();
+		return;
+	}
+
+	if (std::abs(before_v - def_v) < 1e-5f)
+		return;
+
+	recordUndoPoint();
+	r.setter(working_params_, def_v);
+	syncWidgetsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::resetLayerBlurToDefault(size_t row_idx)
+{
+	if (syncing_ui_ || !active_handle_ || row_idx >= layer_rows_.size())
+		return;
+	const std::string &layer_name = layer_rows_[row_idx].name;
+	auto before_map = parse_layer_blur_map(pending_undo_ ? pending_undo_before_.layer_blur_overrides
+							     : working_params_.layer_blur_overrides);
+	const float before_v = (before_map.count(layer_name) > 0) ? before_map[layer_name] : 0.0f;
+
+	auto bmap = parse_layer_blur_map(working_params_.layer_blur_overrides);
+	bmap.erase(layer_name);
+
+	if (pending_undo_) {
+		if (before_v <= 0.05f) {
+			pending_undo_ = false;
+			if (undo_commit_timer_)
+				undo_commit_timer_->stop();
+			working_params_.layer_blur_overrides = serialize_layer_blur_map(bmap);
+			syncLayerRowsFromParams(working_params_);
+			pushUiParamsToFilter(false, true);
+			return;
+		}
+		working_params_.layer_blur_overrides = serialize_layer_blur_map(bmap);
+		syncLayerRowsFromParams(working_params_);
+		pushUiParamsToFilter(false, true);
+		flushPendingUndo();
+		return;
+	}
+
+	if (before_v <= 0.05f)
+		return;
+
+	recordUndoPoint();
+	working_params_.layer_blur_overrides = serialize_layer_blur_map(bmap);
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::resetLayerExposureToDefault(size_t row_idx)
+{
+	if (syncing_ui_ || !active_handle_ || row_idx >= layer_rows_.size())
+		return;
+	const std::string &layer_name = layer_rows_[row_idx].name;
+	auto before_map = parse_layer_exposure_map(pending_undo_ ? pending_undo_before_.layer_exposure_overrides
+								 : working_params_.layer_exposure_overrides);
+	const float before_v = (before_map.count(layer_name) > 0) ? before_map[layer_name] : 0.0f;
+
+	auto emap = parse_layer_exposure_map(working_params_.layer_exposure_overrides);
+	emap.erase(layer_name);
+
+	if (pending_undo_) {
+		if (std::abs(before_v) <= 0.005f) {
+			pending_undo_ = false;
+			if (undo_commit_timer_)
+				undo_commit_timer_->stop();
+			working_params_.layer_exposure_overrides = serialize_layer_exposure_map(emap);
+			syncLayerRowsFromParams(working_params_);
+			pushUiParamsToFilter(false, true);
+			return;
+		}
+		working_params_.layer_exposure_overrides = serialize_layer_exposure_map(emap);
+		syncLayerRowsFromParams(working_params_);
+		pushUiParamsToFilter(false, true);
+		flushPendingUndo();
+		return;
+	}
+
+	if (std::abs(before_v) <= 0.005f)
+		return;
+
+	recordUndoPoint();
+	working_params_.layer_exposure_overrides = serialize_layer_exposure_map(emap);
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
 void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget)
 {
 	bool prev_sync = syncing_ui_;
@@ -2437,6 +2728,7 @@ void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget
 	auto ui_sel = split_source_list(p.ui_bypass_sources);
 	auto blur_byp_sel = split_source_list(p.blur_bypass_sources);
 	auto blur_map = parse_layer_blur_map(p.layer_blur_overrides);
+	auto exposure_map = parse_layer_exposure_map(p.layer_exposure_overrides);
 
 	auto contains = [](const std::vector<std::string> &v, const std::string &s) {
 		return std::find(v.begin(), v.end(), s) != v.end();
@@ -2462,6 +2754,17 @@ void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget
 			row.blur_spin->setValue(static_cast<double>(b));
 			row.blur_spin->setEnabled(!b_ex);
 		}
+
+		float ev = 0.0f;
+		auto eit = exposure_map.find(row.name);
+		if (eit != exposure_map.end())
+			ev = std::clamp(eit->second, -3.0f, 2.0f);
+		if (row.bright_slider && row.bright_slider != skip_widget) {
+			row.bright_slider->setValue(static_cast<int>(std::lround(ev * 100.0f)));
+		}
+		if (row.bright_spin && row.bright_spin != skip_widget) {
+			row.bright_spin->setValue(static_cast<double>(ev));
+		}
 	}
 	syncing_ui_ = prev_sync;
 }
@@ -2473,6 +2776,10 @@ void OpticsDock::loadSelectedInstanceToUi()
 		refreshSceneItems();
 		return;
 	}
+	neutral_baseline_ = working_params_.active_preset_id.empty() && !working_params_.sculpture_enabled &&
+			    !working_params_.depth_enabled && !working_params_.integration_enabled &&
+			    !working_params_.light_fx_enabled && !working_params_.lens_enabled &&
+			    !working_params_.color_enabled;
 	syncWidgetsFromParams(working_params_);
 	refreshSceneItems();
 	updateTelemetry();
@@ -2625,10 +2932,12 @@ void OpticsDock::onResetCurrentPreset()
 	next.ui_bypass_sources = working_params_.ui_bypass_sources;
 	next.blur_bypass_sources = working_params_.blur_bypass_sources;
 	next.layer_blur_overrides = working_params_.layer_blur_overrides;
+	next.layer_exposure_overrides = working_params_.layer_exposure_overrides;
 	next.quality_tier = working_params_.quality_tier;
 	next.ab_compare_enabled = working_params_.ab_compare_enabled;
 	next.ab_split_pos = working_params_.ab_split_pos;
 	next.morph_duration = working_params_.morph_duration;
+	neutral_baseline_ = (entry == nullptr);
 	working_params_ = next;
 	syncWidgetsFromParams(working_params_);
 	pushUiParamsToFilter(true, true);
@@ -2654,6 +2963,7 @@ void OpticsDock::onResetAllToClean()
 		join_source_list(strip_managed_names(split_source_list(working_params_.blur_bypass_sources)));
 	next.quality_tier = working_params_.quality_tier;
 	next.morph_duration = working_params_.morph_duration;
+	neutral_baseline_ = true;
 	working_params_ = next;
 	if (preset_desc_label_) {
 		preset_desc_label_->setText(
@@ -2693,6 +3003,7 @@ void OpticsDock::onAutoAdaptClicked()
 				if (!g_dock_instance || g_dock_instance->active_handle_ != req_handle)
 					return;
 				g_dock_instance->recordUndoPoint();
+				g_dock_instance->neutral_baseline_ = false;
 				g_dock_instance->working_params_ = adapted;
 				g_dock_instance->syncWidgetsFromParams(g_dock_instance->working_params_);
 				g_dock_instance->pushUiParamsToFilter(true, true);

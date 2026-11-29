@@ -1219,6 +1219,7 @@ bool RenderGraph::analyze_scene_for_auto_adapt(const SceneBucketTextures &bucket
 	p.ui_bypass_sources = base_params.ui_bypass_sources;
 	p.blur_bypass_sources = base_params.blur_bypass_sources;
 	p.layer_blur_overrides = base_params.layer_blur_overrides;
+	p.layer_exposure_overrides = base_params.layer_exposure_overrides;
 	p.quality_tier = base_params.quality_tier;
 	p.morph_duration = base_params.morph_duration;
 	p.ab_compare_enabled = base_params.ab_compare_enabled;

@@ -71,8 +71,9 @@ struct FxParams {
 	// --- Global & Layer Binding ---
 	std::string character_sources;
 	std::string ui_bypass_sources;    // 免特效图层（跳过光影、调色、聚光灯、鱼眼/CRT/故障等特效）
-	std::string blur_bypass_sources;  // 免模糊图层（跳过全局背景/前景虚化及单层模糊，100%保持清晰）
-	std::string layer_blur_overrides; // Per-layer lens bokeh blur: "SourceName=12.5\n..."
+	std::string blur_bypass_sources;      // 免模糊图层（跳过全局背景/前景虚化及单层模糊，100%保持清晰）
+	std::string layer_blur_overrides;     // Per-layer lens bokeh blur: "SourceName=12.5\n..."
+	std::string layer_exposure_overrides; // Per-layer brightness (EV): "SourceName=-0.65\n..."
 	float master_strength = 1.0f;
 	int quality_tier = static_cast<int>(QualityTier::Standard);
 	bool ab_compare_enabled = false;
@@ -241,5 +242,7 @@ std::vector<std::string> split_source_list(const std::string &raw);
 std::string join_source_list(const std::vector<std::string> &items);
 std::unordered_map<std::string, float> parse_layer_blur_map(const std::string &raw);
 std::string serialize_layer_blur_map(const std::unordered_map<std::string, float> &map);
+std::unordered_map<std::string, float> parse_layer_exposure_map(const std::string &raw);
+std::string serialize_layer_exposure_map(const std::unordered_map<std::string, float> &map);
 
 } // namespace ovfx

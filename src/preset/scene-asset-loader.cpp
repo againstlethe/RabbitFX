@@ -314,6 +314,9 @@ SceneAssetApplyReport SceneAssetLoader::apply_resolved_layers(void *filter_handl
 		if (rl.spec.blur > 0.05f) {
 			rep.applied_blurs[obs_name] = std::clamp(rl.spec.blur, 0.0f, 36.0f);
 		}
+		if (std::abs(rl.spec.brightness) > 0.005f) {
+			rep.applied_exposures[obs_name] = std::clamp(rl.spec.brightness, -3.0f, 2.0f);
+		}
 		if (is_ui) {
 			rep.applied_ui_names.push_back(obs_name);
 		}
@@ -378,6 +381,7 @@ std::vector<PresetAssetLayer> SceneAssetLoader::capture_current_scene_layers(voi
 	auto char_list = split_source_list(params.character_sources);
 	auto ui_list = split_source_list(params.ui_bypass_sources);
 	auto blur_map = parse_layer_blur_map(params.layer_blur_overrides);
+	auto exposure_map = parse_layer_exposure_map(params.layer_exposure_overrides);
 
 	std::unordered_set<std::string> char_set(char_list.begin(), char_list.end());
 	std::unordered_set<std::string> ui_set(ui_list.begin(), ui_list.end());
@@ -537,6 +541,10 @@ std::vector<PresetAssetLayer> SceneAssetLoader::capture_current_scene_layers(voi
 		auto bit = blur_map.find(ri.name);
 		if (bit != blur_map.end())
 			L.blur = std::clamp(bit->second, 0.0f, 36.0f);
+
+		auto eit = exposure_map.find(ri.name);
+		if (eit != exposure_map.end())
+			L.brightness = std::clamp(eit->second, -3.0f, 2.0f);
 
 		out.push_back(std::move(L));
 	}

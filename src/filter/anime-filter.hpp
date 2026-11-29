@@ -92,10 +92,12 @@ private:
 	std::string cached_ui_str_;
 	std::string cached_blur_bypass_str_;
 	std::string cached_blur_str_;
+	std::string cached_exposure_str_;
 	FastStringSet cached_char_set_;
 	FastStringSet cached_ui_set_;
 	FastStringSet cached_blur_bypass_set_;
 	FastBlurMap cached_blur_map_;
+	FastBlurMap cached_exposure_map_;
 	bool cached_is_passthrough_ = false;
 
 	float elapsed_sec_ = 0.0f;

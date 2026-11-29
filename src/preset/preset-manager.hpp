@@ -30,6 +30,7 @@ struct PresetAssetLayer {
 	bool loop = true;               // Auto-loop video sources
 	bool visible = true;
 	float blur = 0.0f;              // Per-layer optical bokeh blur override (0..36 px)
+	float brightness = 0.0f;        // Per-layer linear exposure override (-3.0..+2.0 EV)
 	float pos_x = 0.5f;             // Normalized position when fit == "none"
 	float pos_y = 0.5f;
 	float scale_x = 1.0f;

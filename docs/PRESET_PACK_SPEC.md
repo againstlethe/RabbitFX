@@ -112,6 +112,7 @@ UTF-8 JSON 文件，`"schema": "rabbitfx/preset/v2"`（完全向下兼容 `obs-v
 | `loop` | bool | 可选 | `true` | 视频图层是否开启硬件解码无缝循环 |
 | `visible` | bool | 可选 | `true` | 载入时是否默认显示该图层 |
 | `blur` | number | 可选 | `0.0` | 该图层的独立光学散景模糊半径（`0.0 ~ 36.0 px`），自动同步到「图层设置」面板 |
+| `brightness` | number | 可选 | `0.0` | 该图层的独立物理线性明暗曝光（`-3.00 ~ +2.00 EV`，`0.0` 为原始亮度），自动同步到「图层设置」面板 |
 
 > **叠放顺序说明**：同为 `"bg"` 或同为 `"fg"` 的多个图层，按 `layers` 数组**从前到后 = OBS 场景从底到顶**依次叠放。也兼容简化写法 `assets.background` / `assets.foreground` 单对象字段。
 

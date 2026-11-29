@@ -113,6 +113,7 @@ UTF-8 JSON file with `"schema": "rabbitfx/preset/v2"` (fully backward-compatible
 | `loop` | bool | Optional | `true` | Enables seamless hardware-decoded video looping |
 | `visible` | bool | Optional | `true` | Initial layer visibility when loaded |
 | `blur` | number | Optional | `0.0` | Per-layer optical bokeh blur radius (`0.0 ~ 36.0 px`), synced automatically with the Layers panel |
+| `brightness` | number | Optional | `0.0` | Per-layer linear brightness exposure (`-3.00 ~ +2.00 EV`, `0.0` = original), synced automatically with the Layers panel |
 
 > **Stacking Order**: Within the same `"bg"` or `"fg"` group, `layers[]` are stacked **from bottom to top** in array order. Legacy single-object `assets.background` / `assets.foreground` fields are also supported.
 

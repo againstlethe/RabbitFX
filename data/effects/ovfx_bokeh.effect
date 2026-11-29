@@ -13,6 +13,7 @@ uniform float  kawase_offset;
 uniform float2 uv_offset;
 uniform float  uv_scale;
 uniform float  input_is_srgb;
+uniform float  layer_exposure_ev;
 
 sampler_state linearClamp {
 	Filter   = Linear;
@@ -78,6 +79,23 @@ float4 sample_input_linear(float2 uv)
 		return sample_layer_linear(uv);
 	}
 	return image.Sample(linearClamp, uv);
+}
+
+// Physical linear per-layer brightness (EV):
+// - Darkening (EV <= 0): exact linear exp2(EV), preserves deep blacks and color saturation.
+// - Brightening (EV > 0): C-infinity monotonic rational highlight shoulder (f(x) = k*x / (1 + 0.45*(k-1)*x))
+//   so midtones lift cleanly without harsh flat highlight clipping or darkening white.
+float3 apply_layer_exposure(float3 straight_lin)
+{
+	if (abs(layer_exposure_ev) <= 1e-4) {
+		return straight_lin;
+	}
+	float k = exp2(layer_exposure_ev);
+	float3 c = max(straight_lin, 0.0);
+	if (layer_exposure_ev > 0.0) {
+		return (c * k) / (1.0 + 0.45 * (k - 1.0) * c);
+	}
+	return c * k;
 }
 
 // =============================================================================
@@ -305,7 +323,7 @@ float4 PSBokehLayer16(VertData v_in) : TARGET
 		return float4(0.0, 0.0, 0.0, 0.0);
 	}
 	float3 premul_lin = acc_rgb / max(w_sum, 1e-4);
-	float3 straight_lin = max(premul_lin / a, 0.0);
+	float3 straight_lin = apply_layer_exposure(max(premul_lin / a, 0.0));
 	float3 straight_srgb = saturate(lin_to_srgb(straight_lin));
 	return float4(straight_srgb * a, a);
 }
@@ -380,7 +398,25 @@ float4 PSBokehLayer32(VertData v_in) : TARGET
 		return float4(0.0, 0.0, 0.0, 0.0);
 	}
 	float3 premul_lin = acc_rgb / max(w_sum, 1e-4);
-	float3 straight_lin = max(premul_lin / a, 0.0);
+	float3 straight_lin = apply_layer_exposure(max(premul_lin / a, 0.0));
+	float3 straight_srgb = saturate(lin_to_srgb(straight_lin));
+	return float4(straight_srgb * a, a);
+}
+
+// Fast 1-tap per-layer brightness pass (used when a layer adjusts exposure without blur)
+float4 PSLayerExposure(VertData v_in) : TARGET
+{
+	float4 s = image.Sample(linearClamp, v_in.uv);
+	float a = saturate(s.a);
+	if (a <= 1e-5) {
+		float peak = max(max(s.r, s.g), s.b);
+		if (peak > 1e-4) {
+			float3 lin = apply_layer_exposure(srgb_to_lin_fast(saturate(s.rgb)));
+			return float4(saturate(lin_to_srgb(lin)), 1.0);
+		}
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float3 straight_lin = apply_layer_exposure(srgb_to_lin_fast(saturate(s.rgb / a)));
 	float3 straight_srgb = saturate(lin_to_srgb(straight_lin));
 	return float4(straight_srgb * a, a);
 }
@@ -445,5 +481,14 @@ technique BokehLayer32
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader  = PSBokehLayer32(v_in);
+	}
+}
+
+technique LayerExposure
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader  = PSLayerExposure(v_in);
 	}
 }

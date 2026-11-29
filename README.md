@@ -5,7 +5,7 @@
 <h1 align="center">RabbitFX</h1>
 
 <p align="center">
-  <strong>Native Anime Photography &amp; Cinema Compositing Scene Filter for OBS Studio (Windows x64, Zero External Software)</strong>
+  <strong>Native Anime Compositing &amp; Cinematic Lighting Plugin for VTubers in OBS Studio (Windows x64 · Zero External Software)</strong>
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 ---
 
-**RabbitFX** brings real-time Japanese anime compositing (**アニメ撮影 / Anime Photography**) directly inside **OBS Studio** — delivering circular-iris optical depth-of-field, background light wrap, adjustable directional rim lighting, dual-stage anime diffusion, film halation, theatrical followspot, live stage lighting, 2.5D breathing parallax, cloud multi-layer scenes, and one-click smart scene harmonization **without launching any external app or Spout2 relay**.
+**RabbitFX** is an OBS Studio scene compositing &amp; lighting plugin **built specifically for VTubers** (Live2D, 3D avatars, VTube Studio, Warudo, PNGTubers, and virtual streamers). It blends your VTuber model seamlessly into any livestream background with real-time Japanese anime photography (**アニメ撮影 / Anime Compositing**) — delivering background light wrap, directional rim lighting, cast shadows, circular-iris depth-of-field, dual-stage anime diffusion, film halation, theatrical followspot, live stage lighting, 2.5D breathing parallax, cloud multi-layer scenes, and one-click smart scene harmonization **directly inside OBS, with zero external apps and no Spout2 relay needed**.
 
 > **Disclaimer:** `OBS`, `OBS Studio`, and `Open Broadcaster Software` are registered trademarks of Wizards of OBS LLC. RabbitFX is an independent third-party open-source plugin for OBS Studio and is not affiliated with or endorsed by the OBS Project.
 

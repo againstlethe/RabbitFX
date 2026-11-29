@@ -5,7 +5,7 @@
 <h1 align="center">RabbitFX</h1>
 
 <p align="center">
-  <strong>OBS Studio 原生动画摄影与影院级合成场景滤镜（Windows x64 · 零外部软件）</strong>
+  <strong>专为 VTuber / VUP 虚拟主播打造的 OBS Studio 原生动画摄影与融合打光插件（Windows x64 · 零外部软件）</strong>
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 
 ---
 
-**RabbitFX** 将实时日式动画摄影后期合成（**アニメ撮影 / 动画摄影**）直接原生集成进 **OBS Studio** —— 无需启动任何外部独立软件、无需 Spout2 中转，即可在 OBS 内实时实现圆形光圈光学景深、背景环境光包裹、可调软硬度的定向轮廓光、双阶动漫柔焦、胶片红晕、舞台追光灯、2.5D 呼吸视差、云端多图层场景装配与一键智能融合。
+**RabbitFX** 是一款 **专为 VTuber / VUP 虚拟主播设计** 的 **OBS Studio** 原生画面融合与动画摄影后期插件（完美兼容 VTube Studio、Warudo、Live2D、3D 模型与 PNGTuber）。它把实时日式动画摄影（**アニメ撮影 / 动画摄影**）直接做进 OBS —— 帮你一键消除「皮套像贴纸一样浮在背景上」的割裂感，无需启动任何外部独立滤镜软件、无需 Spout2 中转，即可在 OBS 内实时实现背景环境光包裹、可调软硬度定向轮廓光、背景落地投影、圆形光圈光学景深、双阶动漫柔焦、胶片红晕、舞台追光灯、2.5D 呼吸视差、云端多图层直播背景装配与一键智能融合。
 
 > **商标声明：** `OBS`、`OBS Studio` 与 `Open Broadcaster Software` 为 Wizards of OBS LLC 的注册商标。RabbitFX 是面向 OBS Studio 的独立第三方开源插件，与 OBS 项目官方无隶属或背书关系。
 

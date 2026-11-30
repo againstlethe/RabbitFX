@@ -34,9 +34,9 @@ RabbitFX ships in **two native language editions** — and **both editions inclu
 
 | Edition | Installer File | Default Language | Live Switching |
 | :--- | :--- | :--- | :--- |
-| **English Edition** | `RabbitFX-v1.2.0-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Chinese Edition (简体中文版)** | `RabbitFX-v1.2.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.2.0-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
+| **English Edition** | `RabbitFX-v1.3.0-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Chinese Edition (简体中文版)** | `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.3.0-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
 
 Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\language.txt` and stays in sync across OBS restarts.
 
@@ -58,6 +58,10 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
   - Karis Anti-Flicker Dual-Kawase Bloom (`透過光`), Dual-Stage Anime Diffusion (`ディフュージョン`) with Face/White-Hair Clarity Guard, and Film Halation
   - Unified **2D Master Key Light Dial** synchronizing Rim Light, Cast Shadow, Dual Color Para (`色パラ`), Volumetric God Rays, Theatrical Followspot, and Live Stage Lighting
   - Center-Protected Radial Chromatic Aberration, Optical $\cos^4$ Tinted Vignette, Anti-Banding Film Grain, Special FX (CRT / Fisheye / Glitch / VHS / Hologram), Filmic Highlight Roll-Off, and standard **Adobe `.cube` 3D LUT** support
+- **True 2.5D Multi-Plane Cinema Camera & Parallax Transitions (`🎥 Cam` Tab)**
+  - **Depth-Separated GPU Camera**: Pan, Zoom (`0.85×–2.40×`), Aspect-Corrected Dutch Roll (`±15°`), Optical Rack-Focus BG Bokeh, and Organic Handheld Drift — where **BG moves slower (with auto-overscan so black corners never appear)**, **Character stays 1:1 focus**, **FG rushes closer with dramatic parallax**, and **UI/Chat overlays stay 100% locked**!
+  - **6 Silky Cinema Transition Styles**: *Smooth Dolly* (quintic velocity motion blur), *Whip Pan* (high-speed directional/zoom blur + edge CA), *Rack Focus* (creamy iris defocus breath), *Elastic Push* (anime spring overshoot), *Light Leak* (warm anamorphic streak flash), and *Cinema Dip* (dark-velvet transition) — automatically syncing with lighting preset & OBS scene switches too!
+  - **Interactive 16:9 Viewfinder, Saved Camera Shots & OBS Hotkeys**: Drag to pan, scroll to zoom, double-click to reset to Wide; includes 6 built-in VTuber shots (*Wide*, *Medium*, *Close-Up*, *Left 1/3*, *Right 1/3*, *Dramatic*) + unlimited custom shots (with optional linked lighting presets) + **7 global OBS Hotkeys** (`RabbitFX: Camera Shot #1–#6` & `Reset Wide`) ready for Stream Deck or keyboard cuts.
 - **Native Qt6 Workbench Dock, Per-Scene Presets & Cinema Transitions**
   - **Multi-Scene Auto-Follow & Per-Scene Presets**: Automatically follows your active OBS scene (`🔗 Auto`), lets you attach RabbitFX to any scene in 1 click (auto-carrying matching character/HUD bindings), and lets you assign a different preset to every OBS scene — working seamlessly for both dedicated per-scene filters and shared nested-scene workflows!
   - **Silky Zero-Pop Preset Morphing & Ghost-Free BG/FG Dissolve**: Quintic optical easing, linear-light color transitions, OFF→ON/ON→OFF geometry locking, 2-phase 3D LUT crossfade, and real-time GPU linear-light BG & FG layer dissolve while your live VTuber stays 100% crisp at 60fps with zero ghosting!
@@ -75,8 +79,8 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 ### Option 1: Standalone One-Click Installer (Recommended)
 
 1. Download your preferred installer from [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest):
-   - **English**: `RabbitFX-v1.2.0-Setup-x64-en-US.exe`
-   - **简体中文**: `RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
+   - **English**: `RabbitFX-v1.3.0-Setup-x64-en-US.exe`
+   - **简体中文**: `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
 2. Run the installer. It automatically detects your OBS Studio installation, offers one-click **Close OBS** / **Launch OBS**, installs the plugin cleanly into `C:\ProgramData\obs-studio\plugins\rabbitfx\`, and registers a standard Windows uninstaller.
 3. Open OBS Studio:
    1. Open **Docks → RabbitFX Workbench** (`停靠窗口 → RabbitFX 摄影工作台`).
@@ -85,7 +89,7 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 
 ### Option 2: Manual Portable Install
 
-Extract `RabbitFX-v1.2.0-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
+Extract `RabbitFX-v1.3.0-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -128,8 +132,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 Outputs are generated in `dist/`:
-- `dist/RabbitFX-v1.2.0-Setup-x64-en-US.exe`
-- `dist/RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.3.0-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
 
 ---
 

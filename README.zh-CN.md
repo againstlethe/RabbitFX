@@ -34,9 +34,9 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 | 版本 | 安装包文件名 | 默认界面语言 | 实时热切换 |
 | :--- | :--- | :--- | :--- |
-| **简体中文版** | `RabbitFX-v1.2.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
-| **English Edition（英文版）** | `RabbitFX-v1.2.0-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
-| **免安装便携包 (中英双语)** | `RabbitFX-v1.2.0-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
+| **简体中文版** | `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
+| **English Edition（英文版）** | `RabbitFX-v1.3.0-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
+| **免安装便携包 (中英双语)** | `RabbitFX-v1.3.0-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
 
 您的语言偏好会自动持久化保存至 `%LOCALAPPDATA%\rabbitfx\language.txt`，下次打开 OBS 自动沿用。
 
@@ -58,6 +58,10 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
   - Karis 防闪烁双阶 Kawase 透光辉光（透過光）、带人脸/白发保护的双阶动漫柔焦（ディフュージョン）与胶片红晕（Halation）
   - 统一 **2D 主光源控制盘**，联动轮廓光、落地投影、双色偏光（色パラ）、丁达尔体积光柱、剧场追光灯与演唱会舞台光束
   - 中心保护径向色散、光学 $\cos^4$ 染色暗角、防色带胶片颗粒、特种镜头滤镜（CRT / 鱼眼 / 故障 / VHS / 全息）、电影级高光柔和滚降，并原生支持 **Adobe `.cube` 3D LUT**
+- **真 2.5D 多平面电影摄像机与视差转场（`🎥 运镜` 专属标签页）**
+  - **GPU 分层视差运镜**：支持平移、镜头缩放（`0.85×–2.40×`）、长宽比校正荷兰角（`±15°`）、机位联动光圈抽焦虚化与手持呼吸微晃 —— 运镜时**背景慢速滑移（内置自动过扫防黑边）**、**角色 1:1 锁定焦平面**、**前景大幅近景视差迎面掠过**，而 **UI/弹幕豁免层 100% 静止不动**！
+  - **6 种影院级丝滑转场风格**：*丝滑推拉*（五次缓动 + 速度动态模糊）、*电影甩镜*（高速动态模糊 + 边缘色散）、*失焦转场*（圆形光圈抽焦散景呼吸）、*弹性推镜*（动漫弹性回弹）、*眩光扫镜*（暖色宽银幕光斑）与 *柔和暗幕*（丝绒压暗过渡）—— 切换灯光预设与 OBS 场景时也能同步播放 2.5D 视差转场！
+  - **16:9 交互式可视取景器、机位预设与 OBS 全局热键**：直接拖拽取景框平移、滚轮推拉缩放、双击丝滑回全景；内置 6 个经典 VTuber 机位（*全景机位*、*半身访谈*、*表情特写*、*左侧三分*、*右侧三分*、*戏剧特写*）+ 无限自定义机位（可选联动绑定灯光预设）+ **7 个 OBS 全局热键**（`RabbitFX: 运镜机位 #1–#6` 与 `运镜重置（全景）`），完美适配键盘快捷键与 Stream Deck 直播一键切镜！
 - **原生 Qt6 摄影工作台 · 多场景专属预设 & 影院级丝滑过渡**
   - **多场景自动跟随 & 专属预设绑定**：实时跟随 OBS 场景切换（`🔗 跟随`），未挂滤镜场景自动浮现一键开启按钮（自动继承同名皮套与弹幕豁免），并可在「多场景专属预设」中为每个场景指定不同预设 —— 无论各场景独立挂滤镜还是嵌套共用同一滤镜，切场景都自动丝滑切换！
   - **零跳变光影过渡 & 人物零重影 BG/FG 线性溶解**：五次光学缓动曲线、线性光色彩融合、聚光灯/舞台光/轮廓光开关零位移跳变、3D LUT 双阶段淡化，切换多图层预设时背景与前景在 GPU 上线性平滑溶解，Live2D / 3D 皮套全程 60fps 实时清晰零重影！
@@ -75,8 +79,8 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 ### 方式一：独立一键安装程序（推荐）
 
 1. 前往 [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest) 下载对应语言版本：
-   - **简体中文版**：`RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
-   - **English Edition（英文版）**：`RabbitFX-v1.2.0-Setup-x64-en-US.exe`
+   - **简体中文版**：`RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
+   - **English Edition（英文版）**：`RabbitFX-v1.3.0-Setup-x64-en-US.exe`
 2. 双击运行安装器：自动检测 OBS Studio 路径、支持一键 **关闭 OBS** / **启动 OBS**，静默安装至 `C:\ProgramData\obs-studio\plugins\rabbitfx\`，并注册标准 Windows 卸载项。
 3. 启动 OBS Studio：
    1. 顶部菜单打开 **停靠窗口 → RabbitFX 摄影工作台**（英文界面为 **Docks → RabbitFX Workbench**）。
@@ -85,7 +89,7 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 ### 方式二：免安装便携包手动部署
 
-下载 `RabbitFX-v1.2.0-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
+下载 `RabbitFX-v1.3.0-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -128,8 +132,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 安装包将生成于 `dist/` 目录：
-- `dist/RabbitFX-v1.2.0-Setup-x64-zh-CN.exe`
-- `dist/RabbitFX-v1.2.0-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.3.0-Setup-x64-en-US.exe`
 
 ---
 

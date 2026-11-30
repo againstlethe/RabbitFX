@@ -22,10 +22,12 @@ uniform float  bg_is_linear;
 uniform float  fg_is_linear;
 uniform float  need_bg_lit;
 uniform float  need_char_lit;
-uniform float2 uv_off_bg;
-uniform float2 uv_off_char;
-uniform float2 uv_off_fg;
-uniform float  uv_scale;
+uniform float4 cam_bg_m;
+uniform float2 cam_bg_t;
+uniform float4 cam_ch_m;
+uniform float2 cam_ch_t;
+uniform float4 cam_fg_m;
+uniform float2 cam_fg_t;
 
 // Grounded Exposure & Subtractive Chiaroscuro Sculpture
 uniform float  bg_exposure_ev;
@@ -106,10 +108,30 @@ float3 srgb_to_lin_fast(float3 c)
 	return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
-float2 apply_parallax(float2 uv, float2 off)
+float2 xform_cam(float2 uv, float4 m, float2 t)
 {
-	float s = max(uv_scale, 0.5);
-	return clamp((uv - 0.5) / s + 0.5 + off, 0.0, 1.0);
+	float2 d = uv - 0.5;
+	return float2(dot(d, m.xy), dot(d, m.zw)) + 0.5 + t;
+}
+
+float2 xform_vec(float2 v, float4 m)
+{
+	return float2(dot(v, m.xy), dot(v, m.zw));
+}
+
+float oob_mask(float2 uv)
+{
+	float2 e = smoothstep(-0.001, 0.0015, uv) * smoothstep(-0.001, 0.0015, 1.0 - uv);
+	return e.x * e.y;
+}
+
+float4 sample_char_safe(float2 uv)
+{
+	float m = oob_mask(uv);
+	if (m <= 1e-4) {
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	return char_tex.Sample(linearClamp, clamp(uv, 0.0, 1.0)) * m;
 }
 
 float rescue_alpha(float4 s)
@@ -198,7 +220,7 @@ float eval_back_dust(float2 uv, float t)
 float4 PSSceneCompositeLit(VertData v_in) : TARGET
 {
 	float2 uv = v_in.uv;
-	float2 uv_ch = apply_parallax(uv, uv_off_char);
+	float2 uv_ch = xform_cam(uv, cam_ch_m, cam_ch_t);
 
 	// Shared key pool & theatrical circular followspot (evaluated at most ONCE per pixel!)
 	bool any_pool = (bg_ambient_dim > 0.001 || char_ambient_dim > 0.001 || char_dir_shade > 0.001 ||
@@ -231,7 +253,7 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 			bg_rgb = max(bg_s.rgb, 0.0);
 			bg_a = saturate(bg_s.a);
 		} else {
-			float4 bg_s = bg_tex.Sample(linearClamp, apply_parallax(uv, uv_off_bg));
+			float4 bg_s = bg_tex.Sample(linearClamp, clamp(xform_cam(uv, cam_bg_m, cam_bg_t), 0.0, 1.0));
 			float3 bg_str;
 			decode_srgb_premul(bg_s, bg_str, bg_a);
 			bg_rgb = bg_str * bg_a;
@@ -273,13 +295,13 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 				};
 				float2 shadow_shift = light_dir * cast_shadow_offset * texel_size;
 				shadow_shift.x += (uv.y - 0.5) * light_dir.x * cast_shadow_offset * 0.22 * texel_size.x;
-				float2 base_uv = uv_ch + shadow_shift;
+				float2 base_uv = uv_ch + xform_vec(shadow_shift, cam_ch_m);
 				float2 blur_scale = cast_shadow_blur * texel_size;
 
 				float sh_alpha = 0.0;
 				[unroll]
 				for (int i = 0; i < 8; ++i) {
-					sh_alpha += rescue_alpha(char_tex.Sample(linearClamp, base_uv + kShadow8[i] * blur_scale));
+					sh_alpha += rescue_alpha(sample_char_safe(base_uv + xform_vec(kShadow8[i] * blur_scale, cam_ch_m)));
 				}
 				sh_alpha *= 0.125;
 
@@ -326,7 +348,7 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 	// 2. Character Layer (Transparent pixels early-skip ALL integration ALU!)
 	// =========================================================================
 	if (has_char_layer > 0.5) {
-		float4 raw_ch = char_tex.Sample(linearClamp, uv_ch);
+		float4 raw_ch = sample_char_safe(uv_ch);
 		float3 col;
 		float a;
 		decode_srgb_premul(raw_ch, col, a);
@@ -339,18 +361,18 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 				if (color_trace_strength > 0.001 || edge_soften > 0.001) {
 					float2 d_in  = texel_size * 1.6;
 					float2 d_out = texel_size * (2.5 + edge_soften * 4.5);
-					float4 n0 = char_tex.Sample(linearClamp, uv_ch + float2(-d_in.x, 0.0));
-					float4 n1 = char_tex.Sample(linearClamp, uv_ch + float2( d_in.x, 0.0));
-					float4 n2 = char_tex.Sample(linearClamp, uv_ch + float2(0.0, -d_in.y));
-					float4 n3 = char_tex.Sample(linearClamp, uv_ch + float2(0.0,  d_in.y));
+					float4 n0 = sample_char_safe(uv_ch + xform_vec(float2(-d_in.x, 0.0), cam_ch_m));
+					float4 n1 = sample_char_safe(uv_ch + xform_vec(float2( d_in.x, 0.0), cam_ch_m));
+					float4 n2 = sample_char_safe(uv_ch + xform_vec(float2(0.0, -d_in.y), cam_ch_m));
+					float4 n3 = sample_char_safe(uv_ch + xform_vec(float2(0.0,  d_in.y), cam_ch_m));
 
 					float a_near = 0.25 * (rescue_alpha(n0) + rescue_alpha(n1) + rescue_alpha(n2) + rescue_alpha(n3));
 					float a_far = a_near;
 					if (edge_soften > 0.001) {
-						float f0 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2(-d_out.x, -d_out.y) * 0.707));
-						float f1 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2( d_out.x, -d_out.y) * 0.707));
-						float f2 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2(-d_out.x,  d_out.y) * 0.707));
-						float f3 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + float2( d_out.x,  d_out.y) * 0.707));
+						float f0 = rescue_alpha(sample_char_safe(uv_ch + xform_vec(float2(-d_out.x, -d_out.y) * 0.707, cam_ch_m)));
+						float f1 = rescue_alpha(sample_char_safe(uv_ch + xform_vec(float2( d_out.x, -d_out.y) * 0.707, cam_ch_m)));
+						float f2 = rescue_alpha(sample_char_safe(uv_ch + xform_vec(float2(-d_out.x,  d_out.y) * 0.707, cam_ch_m)));
+						float f3 = rescue_alpha(sample_char_safe(uv_ch + xform_vec(float2( d_out.x,  d_out.y) * 0.707, cam_ch_m)));
 						a_far = 0.25 * (f0 + f1 + f2 + f3);
 						float a_avg_e = 0.50 * (a_near + a_far);
 						float feathered = min(a, lerp(a, a_avg_e * a_near, 0.92));
@@ -361,10 +383,10 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 						float lum_c = luma_lin(col);
 						if (lum_c < 0.28) {
 							float2 d_wide = texel_size * 3.5;
-							float4 w0 = char_tex.Sample(linearClamp, uv_ch + float2(-d_wide.x, 0.0));
-							float4 w1 = char_tex.Sample(linearClamp, uv_ch + float2( d_wide.x, 0.0));
-							float4 w2 = char_tex.Sample(linearClamp, uv_ch + float2(0.0, -d_wide.y));
-							float4 w3 = char_tex.Sample(linearClamp, uv_ch + float2(0.0,  d_wide.y));
+							float4 w0 = sample_char_safe(uv_ch + xform_vec(float2(-d_wide.x, 0.0), cam_ch_m));
+							float4 w1 = sample_char_safe(uv_ch + xform_vec(float2( d_wide.x, 0.0), cam_ch_m));
+							float4 w2 = sample_char_safe(uv_ch + xform_vec(float2(0.0, -d_wide.y), cam_ch_m));
+							float4 w3 = sample_char_safe(uv_ch + xform_vec(float2(0.0,  d_wide.y), cam_ch_m));
 
 							float3 n_sum = n0.rgb + n1.rgb + n2.rgb + n3.rgb + w0.rgb + w1.rgb + w2.rgb + w3.rgb;
 							float n_a = max(n0.a + n1.a + n2.a + n3.a + w0.a + w1.a + w2.a + w3.a, 1e-4);
@@ -449,8 +471,8 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 					[unroll]
 					for (int i = 0; i < 8; ++i) {
 						float2 dir = kRing8[i];
-						occ_tight += rescue_alpha(char_tex.Sample(linearClamp, uv_ch + dir * tight_s));
-						occ_wide  += rescue_alpha(char_tex.Sample(linearClamp, uv_ch + dir * wide_s));
+						occ_tight += rescue_alpha(sample_char_safe(uv_ch + xform_vec(dir * tight_s, cam_ch_m)));
+						occ_wide  += rescue_alpha(sample_char_safe(uv_ch + xform_vec(dir * wide_s, cam_ch_m)));
 					}
 					occ_tight *= 0.125;
 					occ_wide  *= 0.125;
@@ -466,14 +488,14 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 				// 2f. Directional Background-Modulated HDR Rim Light (adjustable Softness & Opacity!)
 				if (rim_strength > 0.001 && rim_opacity > 0.001) {
 					float soft = saturate(rim_softness);
-					float2 step_uv = light_dir * (rim_width * lerp(0.85, 1.45, soft)) * texel_size;
-					float2 perp = float2(-light_dir.y, light_dir.x) * (rim_width * lerp(0.22, 0.58, soft)) * texel_size;
+					float2 step_uv = xform_vec(light_dir * (rim_width * lerp(0.85, 1.45, soft)) * texel_size, cam_ch_m);
+					float2 perp = xform_vec(float2(-light_dir.y, light_dir.x) * (rim_width * lerp(0.22, 0.58, soft)) * texel_size, cam_ch_m);
 
-					float a_far   = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv));
-					float a_mid   = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.58));
-					float a_near  = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.25));
-					float a_side1 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.72 + perp));
-					float a_side2 = rescue_alpha(char_tex.Sample(linearClamp, uv_ch + step_uv * 0.72 - perp));
+					float a_far   = rescue_alpha(sample_char_safe(uv_ch + step_uv));
+					float a_mid   = rescue_alpha(sample_char_safe(uv_ch + step_uv * 0.58));
+					float a_near  = rescue_alpha(sample_char_safe(uv_ch + step_uv * 0.25));
+					float a_side1 = rescue_alpha(sample_char_safe(uv_ch + step_uv * 0.72 + perp));
+					float a_side2 = rescue_alpha(sample_char_safe(uv_ch + step_uv * 0.72 - perp));
 
 					float occ = a_far * 0.30 + a_mid * 0.26 + a_near * 0.16 + (a_side1 + a_side2) * 0.14;
 					float raw_rim = saturate(a - occ);
@@ -523,15 +545,19 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 	if (has_fg_layer > 0.5) {
 		float3 fg_rgb = float3(0.0, 0.0, 0.0);
 		float fg_a = 0.0;
+		float4 fg_s = fg_tex.Sample(linearClamp, uv);
 		if (fg_is_linear > 0.5) {
-			float4 fg_s = fg_tex.Sample(linearClamp, uv);
 			fg_rgb = max(fg_s.rgb, 0.0);
 			fg_a = saturate(fg_s.a);
 		} else {
-			float4 fg_s = fg_tex.Sample(linearClamp, apply_parallax(uv, uv_off_fg));
-			float3 fg_str;
-			decode_srgb_premul(fg_s, fg_str, fg_a);
-			fg_rgb = fg_str * fg_a;
+			float2 uv_fg = xform_cam(uv, cam_fg_m, cam_fg_t);
+			float m_fg = oob_mask(uv_fg);
+			if (m_fg > 1e-4) {
+				fg_s = fg_tex.Sample(linearClamp, clamp(uv_fg, 0.0, 1.0)) * m_fg;
+				float3 fg_str;
+				decode_srgb_premul(fg_s, fg_str, fg_a);
+				fg_rgb = fg_str * fg_a;
+			}
 		}
 		if (fg_a > 1e-4) {
 			if (followspot_enabled > 0.5) {

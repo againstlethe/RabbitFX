@@ -46,6 +46,69 @@ namespace {
 constexpr const char *kDockId = "rabbitfx_workbench_dock";
 OpticsDock *g_dock_instance = nullptr;
 
+// 7 global OBS Frontend Hotkeys (Wide Reset + Camera Shots #1..#6), persisted with Scene Collections
+constexpr int kCamHotkeyCount = 7;
+obs_hotkey_id g_cam_hotkeys[kCamHotkeyCount] = {
+	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
+	OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID,
+};
+constexpr const char *kCamHotkeyKeys[kCamHotkeyCount] = {
+	"rabbitfx.cam.wide",  "rabbitfx.cam.shot1", "rabbitfx.cam.shot2", "rabbitfx.cam.shot3",
+	"rabbitfx.cam.shot4", "rabbitfx.cam.shot5", "rabbitfx.cam.shot6",
+};
+
+void on_cam_hotkey_triggered(void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+	if (!pressed || !g_dock_instance)
+		return;
+	const int slot = static_cast<int>(reinterpret_cast<intptr_t>(data));
+	QMetaObject::invokeMethod(g_dock_instance, "triggerCameraShotHotkey", Qt::QueuedConnection, Q_ARG(int, slot));
+}
+
+void on_obs_frontend_save_hotkeys(obs_data_t *save_data, bool saving, void *)
+{
+	if (!save_data)
+		return;
+	for (int i = 0; i < kCamHotkeyCount; ++i) {
+		if (g_cam_hotkeys[i] == OBS_INVALID_HOTKEY_ID)
+			continue;
+		if (saving) {
+			obs_data_array_t *arr = obs_hotkey_save(g_cam_hotkeys[i]);
+			obs_data_set_array(save_data, kCamHotkeyKeys[i], arr);
+			obs_data_array_release(arr);
+		} else {
+			obs_data_array_t *arr = obs_data_get_array(save_data, kCamHotkeyKeys[i]);
+			obs_hotkey_load(g_cam_hotkeys[i], arr);
+			obs_data_array_release(arr);
+		}
+	}
+}
+
+void register_camera_hotkeys()
+{
+	for (int i = 0; i < kCamHotkeyCount; ++i) {
+		if (g_cam_hotkeys[i] != OBS_INVALID_HOTKEY_ID)
+			continue;
+		std::string desc = (i == 0) ? LS("RabbitFX: 运镜重置（全景）", "RabbitFX: Camera Reset (Wide)")
+					    : (LS("RabbitFX: 运镜机位 #", "RabbitFX: Camera Shot #") + std::to_string(i));
+		g_cam_hotkeys[i] = obs_hotkey_register_frontend(
+			kCamHotkeyKeys[i], desc.c_str(), on_cam_hotkey_triggered,
+			reinterpret_cast<void *>(static_cast<intptr_t>(i)));
+	}
+	obs_frontend_add_save_callback(on_obs_frontend_save_hotkeys, nullptr);
+}
+
+void unregister_camera_hotkeys()
+{
+	obs_frontend_remove_save_callback(on_obs_frontend_save_hotkeys, nullptr);
+	for (int i = 0; i < kCamHotkeyCount; ++i) {
+		if (g_cam_hotkeys[i] != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(g_cam_hotkeys[i]);
+			g_cam_hotkeys[i] = OBS_INVALID_HOTKEY_ID;
+		}
+	}
+}
+
 // Prevent mouse wheel from accidentally nudging sliders/combos while scrolling the dock;
 // ignoring the wheel event lets the parent QScrollArea scroll smoothly instead.
 // Supports left double-click anywhere on the track or handle to reset to default cleanly.
@@ -352,6 +415,7 @@ OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
 	obs_frontend_add_event_callback(on_obs_frontend_event, this);
 
 	refreshPresets();
+	refreshCameraShots();
 	refreshInstances();
 	refreshSceneBindings();
 	syncActiveObsScene(false);
@@ -377,11 +441,14 @@ void OpticsDock::register_dock()
 		obs_log(LOG_WARNING, "Failed to register RabbitFX dock via obs_frontend_add_dock_by_id.");
 		delete g_dock_instance;
 		g_dock_instance = nullptr;
+		return;
 	}
+	register_camera_hotkeys();
 }
 
 void OpticsDock::unregister_dock()
 {
+	unregister_camera_hotkeys();
 	if (g_dock_instance) {
 		obs_frontend_remove_dock(kDockId);
 		g_dock_instance = nullptr;
@@ -619,13 +686,14 @@ void OpticsDock::buildUi()
 	root->addWidget(hdr_card);
 
 	// --- 分段胶囊导航栏 ---
-	nav_bar_ = new SegmentedNavBar({LQ("⚡ 一键出片", "⚡ Quick"), LQ("🎛️ 精细调光", "🎛️ Studio"),
-					LQ("📑 图层设置", "📑 Layers")});
+	nav_bar_ = new SegmentedNavBar({LQ("⚡ 出片", "⚡ Quick"), LQ("🎥 运镜", "🎥 Cam"), LQ("🎛️ 调光", "🎛️ Grade"),
+					LQ("📑 图层", "📑 Layer")});
 	root->addWidget(nav_bar_);
 
 	pages_stack_ = new QStackedWidget();
 	pages_stack_->setStyleSheet("background: transparent;");
 	pages_stack_->addWidget(buildQuickTab());
+	pages_stack_->addWidget(buildCameraTab());
 	pages_stack_->addWidget(buildFineTuneTab());
 	pages_stack_->addWidget(buildLayersAndSettingsTab());
 	root->addWidget(pages_stack_, 1);
@@ -646,6 +714,10 @@ void OpticsDock::onToggleLanguageClicked()
 	color_rows_.clear();
 	layer_rows_.clear();
 	preset_cards_.clear();
+	camera_shot_cards_.clear();
+	camera_shot_grid_ = nullptr;
+	cam_transition_combo_ = nullptr;
+	cam_framing_widget_ = nullptr;
 	rig_layout_ = nullptr;
 	light_dial_ = nullptr;
 	lut_path_edit_ = nullptr;
@@ -684,6 +756,7 @@ void OpticsDock::onToggleLanguageClicked()
 	working_params_ = saved_params;
 	PresetManager::instance().reload();
 	refreshPresets();
+	refreshCameraShots();
 	refreshInstances();
 	refreshSceneBindings();
 	syncActiveObsScene(false);
@@ -1019,7 +1092,459 @@ QWidget *OpticsDock::buildQuickTab()
 }
 
 // =============================================================================
-// Tab 2: 精细调光（响应式主光源方向盘 + 7 个简短图标折叠卡片）
+// Tab 2: 🎥 电影运镜与 2.5D 视差转场（镜头机位预设 + 6 种转场风格 + 16:9 可视取景器）
+// =============================================================================
+QWidget *OpticsDock::buildCameraTab()
+{
+	auto *page = new QWidget();
+	auto *lay = new QVBoxLayout(page);
+	lay->setContentsMargins(0, 2, 2, 10);
+	lay->setSpacing(8);
+
+	// --- 卡片 1：镜头机位预设 ---
+	auto *shots_card = new StudioCard(
+		LQ("🎥 镜头机位预设", "🎥 Camera Shots"),
+		LQ("点击任意机位即可按下方转场风格丝滑 2.5D 视差运镜（背景/人物/前景层次错开移动，UI 弹幕完全静止）。支持 OBS 热键与 Stream Deck 一键切换。",
+		   "Click any shot to glide with silky 2.5D parallax across BG, Character & FG while keeping UI/chat locked. Bind OBS Hotkeys / Stream Deck to cut shots live."));
+	auto *sc = shots_card->bodyLayout();
+
+	auto *grid_host = new QWidget();
+	grid_host->setStyleSheet("background: transparent;");
+	camera_shot_grid_ = new QGridLayout(grid_host);
+	camera_shot_grid_->setContentsMargins(0, 0, 0, 0);
+	camera_shot_grid_->setHorizontalSpacing(6);
+	camera_shot_grid_->setVerticalSpacing(6);
+	sc->addWidget(grid_host);
+
+	auto *btn_row = new QHBoxLayout();
+	btn_row->setSpacing(5);
+
+	auto *save_shot_btn = new QPushButton(LQ("＋ 存机位", "+ Save Shot"));
+	save_shot_btn->setObjectName("ovfxPrimaryBtn");
+	save_shot_btn->setFixedHeight(26);
+	save_shot_btn->setMinimumWidth(0);
+	save_shot_btn->setCursor(Qt::PointingHandCursor);
+	save_shot_btn->setToolTip(LQ("把当前画面构图保存为新机位（可选联动当前滤镜预设）",
+				     "Save current framing as a camera shot (optionally link active lighting preset)"));
+
+	auto *wide_btn = new QPushButton(LQ("↺ 全景", "↺ Wide"));
+	wide_btn->setFixedHeight(26);
+	wide_btn->setMinimumWidth(0);
+	wide_btn->setCursor(Qt::PointingHandCursor);
+	wide_btn->setToolTip(LQ("丝滑运镜回到 1.00× 全景原画", "Smoothly glide back to 1.00x Wide shot"));
+
+	auto *del_btn = new QPushButton(LQ("删除", "Del"));
+	del_btn->setFixedHeight(26);
+	del_btn->setMinimumWidth(0);
+	del_btn->setCursor(Qt::PointingHandCursor);
+	del_btn->setToolTip(LQ("删除当前选中的镜头机位", "Delete currently selected camera shot"));
+
+	auto *def_btn = new QPushButton(LQ("默认", "Reset"));
+	def_btn->setFixedHeight(26);
+	def_btn->setMinimumWidth(0);
+	def_btn->setCursor(Qt::PointingHandCursor);
+	def_btn->setToolTip(LQ("恢复内置 6 个经典直播机位", "Restore 6 built-in VTuber camera shots"));
+
+	btn_row->addWidget(save_shot_btn, 2);
+	btn_row->addWidget(wide_btn, 1);
+	btn_row->addWidget(del_btn, 1);
+	btn_row->addWidget(def_btn, 1);
+	sc->addLayout(btn_row);
+
+	auto *hk_hint = new QLabel(
+		LQ("💡 OBS「设置 → 热键」搜索 RabbitFX，即可给 #1~#6 机位与回全景绑快捷键或 Stream Deck",
+		   "💡 Search \"RabbitFX\" in OBS Settings → Hotkeys to bind Shots #1–#6 & Wide to keys or Stream Deck"));
+	hk_hint->setWordWrap(true);
+	hk_hint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	hk_hint->setStyleSheet("color: #7C8AA5; font-size: 10px; background: transparent; padding-top: 2px;");
+	sc->addWidget(hk_hint);
+
+	connect(save_shot_btn, &QPushButton::clicked, this, &OpticsDock::onSaveCameraShotClicked);
+	connect(wide_btn, &QPushButton::clicked, this, &OpticsDock::onResetCameraWideClicked);
+	connect(del_btn, &QPushButton::clicked, this, &OpticsDock::onDeleteCameraShotClicked);
+	connect(def_btn, &QPushButton::clicked, this, &OpticsDock::onResetDefaultCameraShotsClicked);
+	lay->addWidget(shots_card);
+
+	// --- 卡片 2：电影转场与 2.5D 视差 ---
+	auto *trans_card = new StudioCard(
+		LQ("✨ 转场风格与 2.5D 视差", "✨ Transition & 2.5D Parallax"),
+		LQ("选择切机位与切滤镜预设时的运动曲线与镜头特效；视差越大，背景/人物/前景之间的纵深立体错位感越强。",
+		   "Pick the motion curve & cinema FX for shot and preset switches. Higher parallax deepens BG / Character / FG separation."));
+	auto *tc = trans_card->bodyLayout();
+
+	auto *style_row = new QHBoxLayout();
+	style_row->setSpacing(6);
+	auto *style_lbl = new QLabel(LQ("转场风格", "Style"));
+	style_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	cam_transition_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_transition_combo_);
+	cam_transition_combo_->addItem(LQ("🌊 丝滑推拉（速度模糊）", "🌊 Smooth Dolly (Velocity Blur)"), 0);
+	cam_transition_combo_->addItem(LQ("⚡ 电影甩镜（高速模糊+色散）", "⚡ Whip Pan (Fast Blur + CA)"), 1);
+	cam_transition_combo_->addItem(LQ("📷 失焦转场（光圈抽焦散景）", "📷 Rack Focus (Iris Defocus)"), 2);
+	cam_transition_combo_->addItem(LQ("🎬 弹性推镜（动漫弹性回弹）", "🎬 Elastic Push (Spring Bounce)"), 3);
+	cam_transition_combo_->addItem(LQ("✨ 眩光扫镜（暖色宽银幕闪）", "✨ Light Leak (Anamorphic Flash)"), 4);
+	cam_transition_combo_->addItem(LQ("🌙 柔和暗幕（丝绒压暗过渡）", "🌙 Cinema Dip (Velvet Dark Dip)"), 5);
+	style_row->addWidget(style_lbl);
+	style_row->addWidget(cam_transition_combo_, 1);
+	tc->addLayout(style_row);
+
+	connect(cam_transition_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_transition_style = cam_transition_combo_->itemData(idx).toInt();
+		pushUiParamsToFilter(false, true);
+	});
+
+	addFloatSlider(
+		tc, LQ("⏱ 转场时长", "⏱ Duration"), 0.15f, 3.50f, 2,
+		[](const FxParams &p) { return p.cam_transition_dur; },
+		[](FxParams &p, float v) { p.cam_transition_dur = v; },
+		LQ("切机位与转场动画的耗时，建议 0.70~1.20 秒最丝滑（双击恢复 0.95s）",
+		   "Camera & transition duration; 0.70–1.20s feels most silky (double-click resets to 0.95s)"),
+		" s");
+
+	addFloatSlider(
+		tc, LQ("🧊 2.5D 视差深度", "🧊 2.5D Parallax"), 0.00f, 1.60f, 2,
+		[](const FxParams &p) { return p.cam_parallax; },
+		[](FxParams &p, float v) { p.cam_parallax = v; },
+		LQ("0 = 平面缩放；0.65~1.20 = 推拉/平移时前景冲近、背景缓慢滑移的强烈 2.5D 景深立体感",
+		   "0 = flat zoom; 0.65–1.20 = dramatic 2.5D separation where FG rushes past & BG glides slower"));
+
+	addFloatSlider(
+		tc, LQ("📹 手持呼吸微晃", "📹 Handheld Drift"), 0.00f, 1.00f, 2,
+		[](const FxParams &p) { return p.cam_handheld; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_handheld = v;
+		},
+		LQ("模拟电影稳定器/手持摄像机的自然呼吸漂移，自动带动 2.5D 前后景视差",
+		   "Organic cinema camera micro-drift with automatic 2.5D multi-plane parallax"));
+
+	addBoolToggle(
+		tc, LQ("切预设/场景时同步播放 2.5D 转场", "Sync 2.5D transition on preset/scene cut"),
+		[](const FxParams &p) { return p.cam_sync_preset_transition; },
+		[](FxParams &p, bool v) { p.cam_sync_preset_transition = v; },
+		LQ("开启后，切换调色预设或 OBS 场景时也会自动叠加柔和的 2.5D 视差呼吸与当前转场特效",
+		   "When enabled, lighting preset & OBS scene switches play a synchronized 2.5D parallax transition pulse"));
+
+	lay->addWidget(trans_card);
+
+	// --- 卡片 3：16:9 可视取景器与精细微调 ---
+	auto *frame_card = new StudioCard(
+		LQ("🎯 可视取景器与构图微调", "🎯 Live Viewfinder & Framing"),
+		LQ("直接在下方 16:9 取景框内拖拽平移、滚轮放大、双击丝滑回全景；紫色虚线代表背景视差、粉色虚线代表前景视差。",
+		   "Drag inside the 16:9 viewfinder to pan, scroll wheel to zoom, double-click to reset to Wide. Indigo = BG parallax, Pink = FG parallax."));
+	auto *fc = frame_card->bodyLayout();
+
+	cam_framing_widget_ = new CameraFramingWidget();
+	fc->addWidget(cam_framing_widget_);
+
+	connect(cam_framing_widget_, &CameraFramingWidget::framingChanged, this, [this](float px, float py, float zm) {
+		if (syncing_ui_)
+			return;
+		beginContinuousUndo();
+		working_params_.cam_enabled = true;
+		working_params_.cam_pan_x = px;
+		working_params_.cam_pan_y = py;
+		working_params_.cam_zoom = zm;
+		working_params_.active_camera_shot_id.clear();
+		syncWidgetsFromParams(working_params_, cam_framing_widget_);
+		pushUiParamsToFilter(false, false);
+		scheduleDebouncedPersist();
+	});
+	connect(cam_framing_widget_, &CameraFramingWidget::framingFinished, this, [this]() {
+		if (syncing_ui_)
+			return;
+		pushUiParamsToFilter(false, true);
+	});
+	connect(cam_framing_widget_, &CameraFramingWidget::resetRequested, this, &OpticsDock::onResetCameraWideClicked);
+
+	addFloatSlider(
+		fc, LQ("🔍 镜头缩放", "🔍 Zoom"), 0.85f, 2.40f, 2, [](const FxParams &p) { return p.cam_zoom; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_zoom = v;
+			p.active_camera_shot_id.clear();
+		},
+		LQ("拉近特写或微微拉远，背景会自动微过扫确保永不露黑边（双击回 1.00×）",
+		   "Dolly in/out; BG auto-overscans so black corners never appear (double-click resets to 1.00x)"),
+		"×");
+
+	addFloatSlider(
+		fc, LQ("↔ 水平取景", "↔ Pan X"), -0.45f, 0.45f, 2, [](const FxParams &p) { return p.cam_pan_x; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_pan_x = v;
+			p.active_camera_shot_id.clear();
+		},
+		LQ("正值镜头右移（人物居左，适合右侧放弹幕/游戏），负值镜头左移（双击归零）",
+		   "Positive moves viewfinder right (avatar sits on left third); negative moves left (double-click resets)"));
+
+	addFloatSlider(
+		fc, LQ("↕ 垂直取景", "↕ Pan Y"), -0.45f, 0.45f, 2, [](const FxParams &p) { return p.cam_pan_y; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_pan_y = v;
+			p.active_camera_shot_id.clear();
+		},
+		LQ("负值向上移取景框对准脸部特写，正值向下移展示下半身（双击归零）",
+		   "Negative frames higher toward the face for close-ups; positive frames lower (double-click resets)"));
+
+	addFloatSlider(
+		fc, LQ("↻ 荷兰倾角", "↻ Roll"), -15.0f, 15.0f, 1, [](const FxParams &p) { return p.cam_roll_deg; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_roll_deg = v;
+			p.active_camera_shot_id.clear();
+		},
+		LQ("轻微倾角（±2°~4°）即可拍出极具张力的动漫特写镜头，长宽比自动校正不拉伸（双击归零）",
+		   "Subtle Dutch tilt (±2°–4°) adds anime drama with aspect-corrected rotation (double-click resets)"),
+		"°");
+
+	addFloatSlider(
+		fc, LQ("📷 联动虚化", "📷 Rack Focus"), -8.0f, 24.0f, 1, [](const FxParams &p) { return p.cam_dof_rack; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_dof_rack = v;
+			p.active_camera_shot_id.clear();
+		},
+		LQ("叠加在背景虚化上的机位抽焦增量：切特写时自动加深背景光圈虚化，切回全景自动变清晰",
+		   "Extra optical bokeh delta for this shot: deepens BG blur on Close-Up and sharpens back on Wide"),
+		" px");
+
+	lay->addWidget(frame_card);
+	lay->addStretch(1);
+	return make_responsive_scroll(page);
+}
+
+void OpticsDock::refreshCameraShots()
+{
+	if (!camera_shot_grid_)
+		return;
+	while (QLayoutItem *it = camera_shot_grid_->takeAt(0)) {
+		if (QWidget *w = it->widget())
+			delete w;
+		delete it;
+	}
+	camera_shot_cards_.clear();
+
+	const auto &shots = PresetManager::instance().camera_shots();
+	for (size_t i = 0; i < shots.size(); ++i) {
+		const auto &s = shots[i];
+		QString title = QString::fromStdString(PresetManager::localized_shot_name(s));
+		QString meta = QString("%1×").arg(s.zoom, 0, 'f', 2);
+		if (std::abs(s.pan_x) >= 0.03f)
+			meta += (s.pan_x > 0.0f) ? " · L" : " · R";
+		if (std::abs(s.roll_deg) >= 0.3f)
+			meta += QString(" · %1°").arg(s.roll_deg, 0, 'f', 1);
+		if (std::abs(s.dof_rack) >= 0.5f)
+			meta += QString(" · %1%2px").arg(s.dof_rack > 0 ? "+" : "").arg(s.dof_rack, 0, 'f', 0);
+		if (!s.linked_preset_id.empty())
+			meta += " · 🎨";
+
+		int hk_slot = (i < 6) ? static_cast<int>(i + 1) : 0;
+		auto *card = new CameraShotCardButton(QString::fromStdString(s.id), title, meta, hk_slot);
+		connect(card, &CameraShotCardButton::clicked, this, &OpticsDock::onCameraShotCardClicked);
+		camera_shot_grid_->addWidget(card, static_cast<int>(i / 2), static_cast<int>(i % 2));
+		camera_shot_cards_.push_back(card);
+	}
+	updateCameraShotSelection();
+}
+
+void OpticsDock::updateCameraShotSelection()
+{
+	const QString cur = QString::fromStdString(working_params_.active_camera_shot_id);
+	for (auto *card : camera_shot_cards_) {
+		card->setSelected(!cur.isEmpty() && card->shotId() == cur);
+	}
+}
+
+void OpticsDock::applyCameraShotToHandle(void *handle, const CameraShot &shot, bool is_active_ui, bool record_undo)
+{
+	if (!handle)
+		return;
+	if (is_active_ui && handle == active_handle_) {
+		if (record_undo)
+			recordUndoPoint();
+		working_params_.cam_enabled = true;
+		working_params_.cam_pan_x = std::clamp(shot.pan_x, -0.45f, 0.45f);
+		working_params_.cam_pan_y = std::clamp(shot.pan_y, -0.45f, 0.45f);
+		working_params_.cam_zoom = std::clamp(shot.zoom, 0.85f, 2.40f);
+		working_params_.cam_roll_deg = std::clamp(shot.roll_deg, -15.0f, 15.0f);
+		working_params_.cam_parallax = std::clamp(shot.parallax, 0.0f, 1.60f);
+		working_params_.cam_dof_rack = std::clamp(shot.dof_rack, -8.0f, 24.0f);
+		working_params_.cam_handheld = std::clamp(shot.handheld, 0.0f, 1.0f);
+		working_params_.active_camera_shot_id = shot.id;
+		syncWidgetsFromParams(working_params_);
+	}
+
+	AnimeFilter::apply_camera_shot(handle, shot, true);
+
+	// Optional linked lighting preset: seamlessly morphs lighting + assets alongside the camera move!
+	if (!shot.linked_preset_id.empty()) {
+		if (const PresetEntry *entry = PresetManager::instance().find_by_id(shot.linked_preset_id)) {
+			const bool allow_assets = auto_load_assets_toggle_ ? auto_load_assets_toggle_->isChecked() : true;
+			applyPresetToHandle(handle, *entry, is_active_ui && handle == active_handle_, allow_assets,
+					    false, true);
+		}
+	}
+}
+
+void OpticsDock::onCameraShotCardClicked(const QString &shot_id)
+{
+	if (!active_handle_)
+		return;
+	const CameraShot *shot = PresetManager::instance().find_camera_shot_by_id(shot_id.toStdString());
+	if (!shot)
+		return;
+	applyCameraShotToHandle(active_handle_, *shot, true, true);
+}
+
+void OpticsDock::triggerCameraShotHotkey(int slot)
+{
+	// Target the active OBS scene's RabbitFX filter first, falling back to the Dock's selected instance
+	void *target = nullptr;
+	obs_source_t *cur_sc = obs_frontend_get_current_scene();
+	if (cur_sc) {
+		target = AnimeFilter::find_filter_for_scene(cur_sc);
+		obs_source_release(cur_sc);
+	}
+	if (!target)
+		target = active_handle_;
+	if (!target) {
+		auto insts = AnimeFilter::list_instances();
+		if (!insts.empty())
+			target = insts.front().handle;
+	}
+	if (!target)
+		return;
+
+	const bool is_active = (target == active_handle_);
+	if (slot <= 0) {
+		CameraShot wide{};
+		wide.id = "shot_wide";
+		wide.name = L("全景机位", "Wide Shot");
+		wide.pan_x = 0.0f;
+		wide.pan_y = 0.0f;
+		wide.zoom = 1.0f;
+		wide.roll_deg = 0.0f;
+		FxParams cur_p{};
+		if (AnimeFilter::get_instance_params(target, cur_p))
+			wide.parallax = cur_p.cam_parallax;
+		applyCameraShotToHandle(target, wide, is_active, false);
+		return;
+	}
+
+	const CameraShot *shot = PresetManager::instance().camera_shot_at(static_cast<size_t>(slot - 1));
+	if (!shot)
+		return;
+	applyCameraShotToHandle(target, *shot, is_active, false);
+}
+
+void OpticsDock::onSaveCameraShotClicked()
+{
+	bool ok = false;
+	QString name = QInputDialog::getText(this, LQ("保存镜头机位", "Save Camera Shot"),
+					     LQ("请输入机位名称（例如：唱歌特写 / 聊天右侧）：",
+						"Enter shot name (e.g. Singing Close-Up / Chat Right):"),
+					     QLineEdit::Normal, LQ("自定义机位", "Custom Shot"), &ok);
+	if (!ok || name.trimmed().isEmpty())
+		return;
+
+	std::string linked_pid;
+	if (!working_params_.active_preset_id.empty()) {
+		if (const PresetEntry *pe = PresetManager::instance().find_by_id(working_params_.active_preset_id)) {
+			auto ans = QMessageBox::question(
+				this, LQ("联动灯光预设？", "Link Lighting Preset?"),
+				LQ("是否将当前光影预设【%1】绑定到此机位？\n选「是」后，切换到该机位时会自动同步切换灯光预设。",
+				   "Link current lighting preset [%1] to this camera shot?\n"
+				   "If Yes, switching to this shot will also morph to that lighting preset.")
+					.arg(QString::fromStdString(pe->name)),
+				QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+			if (ans == QMessageBox::Yes)
+				linked_pid = pe->id;
+		}
+	}
+
+	auto shots = PresetManager::instance().camera_shots();
+	CameraShot s;
+	QString safe_id = name.trimmed().toLower().replace(QRegularExpression("[^a-z0-9\\x{4e00}-\\x{9fff}]+"), "_");
+	if (safe_id.isEmpty())
+		safe_id = "shot";
+	s.id = "shot_user_" + safe_id.toStdString() + "_" + std::to_string(shots.size() + 1);
+	s.name = name.trimmed().toStdString();
+	s.pan_x = working_params_.cam_pan_x;
+	s.pan_y = working_params_.cam_pan_y;
+	s.zoom = working_params_.cam_zoom;
+	s.roll_deg = working_params_.cam_roll_deg;
+	s.parallax = working_params_.cam_parallax;
+	s.dof_rack = working_params_.cam_dof_rack;
+	s.handheld = working_params_.cam_handheld;
+	s.linked_preset_id = linked_pid;
+	shots.push_back(s);
+	PresetManager::instance().save_camera_shots(shots);
+
+	working_params_.active_camera_shot_id = s.id;
+	refreshCameraShots();
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onResetCameraWideClicked()
+{
+	if (!active_handle_)
+		return;
+	CameraShot wide{};
+	wide.id = "shot_wide";
+	wide.name = L("全景机位", "Wide Shot");
+	wide.pan_x = 0.0f;
+	wide.pan_y = 0.0f;
+	wide.zoom = 1.0f;
+	wide.roll_deg = 0.0f;
+	wide.parallax = working_params_.cam_parallax;
+	wide.dof_rack = 0.0f;
+	wide.handheld = 0.0f;
+	applyCameraShotToHandle(active_handle_, wide, true, true);
+}
+
+void OpticsDock::onDeleteCameraShotClicked()
+{
+	if (working_params_.active_camera_shot_id.empty()) {
+		QMessageBox::information(this, "RabbitFX",
+					 LQ("请先点选一个要删除的镜头机位卡片。",
+					    "Please click a camera shot card first to select it for deletion."));
+		return;
+	}
+	auto shots = PresetManager::instance().camera_shots();
+	if (shots.size() <= 1) {
+		QMessageBox::information(this, "RabbitFX",
+					 LQ("至少需要保留 1 个机位；若需重置请点「默认」。",
+					    "At least 1 camera shot must remain. Click Reset to restore defaults."));
+		return;
+	}
+	const std::string target_id = working_params_.active_camera_shot_id;
+	shots.erase(std::remove_if(shots.begin(), shots.end(),
+				   [&](const CameraShot &s) { return s.id == target_id; }),
+		    shots.end());
+	PresetManager::instance().save_camera_shots(shots);
+	working_params_.active_camera_shot_id.clear();
+	refreshCameraShots();
+}
+
+void OpticsDock::onResetDefaultCameraShotsClicked()
+{
+	auto ans = QMessageBox::question(this, LQ("恢复默认机位", "Restore Default Shots"),
+					 LQ("确定要将镜头机位列表恢复为内置的 6 个经典机位吗？",
+					    "Restore the 6 built-in VTuber cinema camera shots?"),
+					 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+	if (ans != QMessageBox::Yes)
+		return;
+	PresetManager::instance().reset_default_camera_shots();
+	refreshCameraShots();
+}
+
+// =============================================================================
+// Tab 3: 精细调光（响应式主光源方向盘 + 7 个简短图标折叠卡片）
 // =============================================================================
 QWidget *OpticsDock::buildFineTuneTab()
 {
@@ -2092,6 +2617,20 @@ void OpticsDock::applyPresetToHandle(void *handle, const PresetEntry &entry, boo
 	next.morph_duration = base_p.morph_duration;
 	next.active_preset_id = entry.id;
 
+	// Preserve user's 2.5D cinema camera framing & transition settings across lighting preset switches
+	next.cam_enabled = base_p.cam_enabled;
+	next.cam_pan_x = base_p.cam_pan_x;
+	next.cam_pan_y = base_p.cam_pan_y;
+	next.cam_zoom = base_p.cam_zoom;
+	next.cam_roll_deg = base_p.cam_roll_deg;
+	next.cam_parallax = base_p.cam_parallax;
+	next.cam_dof_rack = base_p.cam_dof_rack;
+	next.cam_handheld = base_p.cam_handheld;
+	next.cam_transition_style = base_p.cam_transition_style;
+	next.cam_transition_dur = base_p.cam_transition_dur;
+	next.cam_sync_preset_transition = base_p.cam_sync_preset_transition;
+	next.active_camera_shot_id = base_p.active_camera_shot_id;
+
 	if (is_active_ui && handle == active_handle_) {
 		neutral_baseline_ = false;
 		working_params_ = next;
@@ -2099,6 +2638,11 @@ void OpticsDock::applyPresetToHandle(void *handle, const PresetEntry &entry, boo
 		pushUiParamsToFilter(morph, true);
 	} else {
 		AnimeFilter::apply_params_to_instance(handle, next, morph, true);
+	}
+
+	if (morph && next.cam_enabled && next.cam_sync_preset_transition) {
+		const float pulse_dur = std::max(next.morph_duration, next.cam_transition_dur * 0.85f);
+		AnimeFilter::trigger_preset_transition_pulse(handle, pulse_dur);
 	}
 
 	if (allow_assets) {
@@ -3019,12 +3563,23 @@ void OpticsDock::syncWidgetsFromParams(const FxParams &p, QWidget *skip_widget)
 			quality_combo_->setCurrentIndex(qidx);
 	}
 
+	if (cam_transition_combo_ && cam_transition_combo_ != skip_widget) {
+		int cidx = cam_transition_combo_->findData(p.cam_transition_style);
+		if (cidx >= 0)
+			cam_transition_combo_->setCurrentIndex(cidx);
+	}
+	if (cam_framing_widget_ && cam_framing_widget_ != skip_widget) {
+		cam_framing_widget_->setCameraState(p.cam_pan_x, p.cam_pan_y, p.cam_zoom, p.cam_roll_deg,
+						    p.cam_parallax);
+	}
+
 	if (lut_path_edit_)
 		lut_path_edit_->setText(QString::fromStdString(p.lut_path));
 	if (light_dial_ != skip_widget)
 		updateLightDialFromParams(p);
 
 	updatePresetCardSelection();
+	updateCameraShotSelection();
 	updateSceneContextUi();
 	syncLayerRowsFromParams(p, skip_widget);
 
@@ -3136,6 +3691,18 @@ void OpticsDock::onResetCurrentPreset()
 	next.ab_compare_enabled = working_params_.ab_compare_enabled;
 	next.ab_split_pos = working_params_.ab_split_pos;
 	next.morph_duration = working_params_.morph_duration;
+	next.cam_enabled = working_params_.cam_enabled;
+	next.cam_pan_x = working_params_.cam_pan_x;
+	next.cam_pan_y = working_params_.cam_pan_y;
+	next.cam_zoom = working_params_.cam_zoom;
+	next.cam_roll_deg = working_params_.cam_roll_deg;
+	next.cam_parallax = working_params_.cam_parallax;
+	next.cam_dof_rack = working_params_.cam_dof_rack;
+	next.cam_handheld = working_params_.cam_handheld;
+	next.cam_transition_style = working_params_.cam_transition_style;
+	next.cam_transition_dur = working_params_.cam_transition_dur;
+	next.cam_sync_preset_transition = working_params_.cam_sync_preset_transition;
+	next.active_camera_shot_id = working_params_.active_camera_shot_id;
 	neutral_baseline_ = (entry == nullptr);
 	working_params_ = next;
 	syncWidgetsFromParams(working_params_);
@@ -3166,6 +3733,9 @@ void OpticsDock::onResetAllToClean()
 		join_source_list(strip_managed_names(split_source_list(working_params_.blur_bypass_sources)));
 	next.quality_tier = working_params_.quality_tier;
 	next.morph_duration = working_params_.morph_duration;
+	next.cam_transition_style = working_params_.cam_transition_style;
+	next.cam_transition_dur = working_params_.cam_transition_dur;
+	next.cam_sync_preset_transition = working_params_.cam_sync_preset_transition;
 	neutral_baseline_ = true;
 	working_params_ = next;
 	if (preset_desc_label_) {

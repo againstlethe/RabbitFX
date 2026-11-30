@@ -187,6 +187,7 @@ void SceneSplitter::destroy()
 	bokeh_p_bokeh_boost_ = nullptr;
 	bokeh_p_input_is_srgb_ = nullptr;
 	bokeh_p_layer_exposure_ev_ = nullptr;
+	bokeh_p_cam_zero_oob_ = nullptr;
 	def_p_image_ = nullptr;
 
 	cached_item_sizes_.clear();
@@ -225,6 +226,7 @@ void SceneSplitter::cache_bokeh_params(gs_effect_t *bokeh_eff)
 		bokeh_p_bokeh_boost_ = gs_effect_get_param_by_name(bokeh_eff, "bokeh_boost");
 		bokeh_p_input_is_srgb_ = gs_effect_get_param_by_name(bokeh_eff, "input_is_srgb");
 		bokeh_p_layer_exposure_ev_ = gs_effect_get_param_by_name(bokeh_eff, "layer_exposure_ev");
+		bokeh_p_cam_zero_oob_ = gs_effect_get_param_by_name(bokeh_eff, "cam_zero_oob");
 	}
 	if (!def_p_image_) {
 		gs_effect_t *def_eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
@@ -522,6 +524,8 @@ void SceneSplitter::render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t
 					vec2_set(&ts, 1.0f / static_cast<float>(bw), 1.0f / static_cast<float>(bh));
 					gs_effect_set_vec2(bokeh_p_texel_size_, &ts);
 				}
+				if (bokeh_p_cam_zero_oob_)
+					gs_effect_set_float(bokeh_p_cam_zero_oob_, 0.0f);
 				while (gs_effect_loop(bokeh_eff, "IrisLayerPre")) {
 					gs_draw_sprite(nullptr, 0, bw, bh);
 				}
@@ -559,6 +563,8 @@ void SceneSplitter::render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t
 		gs_effect_set_float(bokeh_p_input_is_srgb_, iris_in_srgb ? 1.0f : 0.0f);
 	if (bokeh_p_layer_exposure_ev_)
 		gs_effect_set_float(bokeh_p_layer_exposure_ev_, exposure_ev);
+	if (bokeh_p_cam_zero_oob_)
+		gs_effect_set_float(bokeh_p_cam_zero_oob_, 0.0f);
 
 	while (gs_effect_loop(bokeh_eff, tech)) {
 		gs_draw_sprite(nullptr, 0, bw, bh);

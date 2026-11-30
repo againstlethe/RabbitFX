@@ -23,6 +23,25 @@
 
 namespace ovfx {
 
+struct TransitionFxState {
+	float motion_vx = 0.0f;    // Directional motion blur UV velocity X
+	float motion_vy = 0.0f;    // Directional motion blur UV velocity Y
+	float zoom_blur = 0.0f;    // Radial zoom motion blur intensity (0..1)
+	float extra_dof_px = 0.0f; // Rack-focus extra bokeh radius (px)
+	float flash = 0.0f;        // Anamorphic light-leak streak intensity (0..1.5)
+	float dip = 0.0f;          // Soft dark-velvet cinema dip (0..1)
+	float ca_boost = 0.0f;     // Extra edge CA boost during whip pan (0..1.5)
+	float dolly_breath = 0.0f; // Subtle 2.5D zoom breath during preset/scene transition
+	float pan_breath_x = 0.0f; // Subtle 2.5D horizontal parallax glide during preset/scene transition
+
+	bool active() const
+	{
+		return std::abs(motion_vx) > 1e-4f || std::abs(motion_vy) > 1e-4f || zoom_blur > 1e-4f ||
+		       extra_dof_px > 0.01f || flash > 1e-4f || dip > 1e-4f || ca_boost > 1e-4f ||
+		       std::abs(dolly_breath) > 1e-4f || std::abs(pan_breath_x) > 1e-4f;
+	}
+};
+
 class RenderGraph {
 public:
 	RenderGraph() = default;
@@ -41,7 +60,7 @@ public:
 	// Executes the Mega-Fusion Linear HDR compositing graph (only 2 full-res passes on normal presets!)
 	// and draws the final frame directly to OBS's active render target.
 	float render(const SceneBucketTextures &buckets, uint32_t width, uint32_t height, const FxParams &params,
-		     float elapsed_time_sec);
+		     float elapsed_time_sec, const TransitionFxState &trans_fx = {});
 
 	// Called during zero-cost passthrough bypass so unused RTs reclaim VRAM after ~3 seconds
 	void tick_passthrough_reclaim();
@@ -103,8 +122,9 @@ private:
 		gs_eparam_t *blur_radius = nullptr;
 		gs_eparam_t *bokeh_boost = nullptr;
 		gs_eparam_t *kawase_offset = nullptr;
-		gs_eparam_t *uv_offset = nullptr;
-		gs_eparam_t *uv_scale = nullptr;
+		gs_eparam_t *cam_m = nullptr;
+		gs_eparam_t *cam_t = nullptr;
+		gs_eparam_t *cam_zero_oob = nullptr;
 		gs_eparam_t *input_is_srgb = nullptr;
 	};
 
@@ -126,10 +146,12 @@ private:
 		gs_eparam_t *fg_is_linear = nullptr;
 		gs_eparam_t *need_bg_lit = nullptr;
 		gs_eparam_t *need_char_lit = nullptr;
-		gs_eparam_t *uv_off_bg = nullptr;
-		gs_eparam_t *uv_off_char = nullptr;
-		gs_eparam_t *uv_off_fg = nullptr;
-		gs_eparam_t *uv_scale = nullptr;
+		gs_eparam_t *cam_bg_m = nullptr;
+		gs_eparam_t *cam_bg_t = nullptr;
+		gs_eparam_t *cam_ch_m = nullptr;
+		gs_eparam_t *cam_ch_t = nullptr;
+		gs_eparam_t *cam_fg_m = nullptr;
+		gs_eparam_t *cam_fg_t = nullptr;
 
 		gs_eparam_t *bg_exposure_ev = nullptr;
 		gs_eparam_t *char_exposure_ev = nullptr;
@@ -199,8 +221,14 @@ private:
 		gs_eparam_t *texel_size = nullptr;
 		gs_eparam_t *aspect_ratio = nullptr;
 		gs_eparam_t *time_sec = nullptr;
-		gs_eparam_t *uv_off_char = nullptr;
-		gs_eparam_t *uv_scale = nullptr;
+		gs_eparam_t *cam_ch_m = nullptr;
+		gs_eparam_t *cam_ch_t = nullptr;
+
+		gs_eparam_t *trans_motion_vec = nullptr;
+		gs_eparam_t *trans_zoom_blur = nullptr;
+		gs_eparam_t *trans_flash = nullptr;
+		gs_eparam_t *trans_dip = nullptr;
+		gs_eparam_t *trans_ca_boost = nullptr;
 
 		gs_eparam_t *need_glow = nullptr;
 		gs_eparam_t *has_char_layer = nullptr;
@@ -295,6 +323,7 @@ private:
 
 	static void set_vec2(gs_eparam_t *p, float x, float y);
 	static void set_vec3(gs_eparam_t *p, float x, float y, float z);
+	static void set_vec4(gs_eparam_t *p, float x, float y, float z, float w);
 	static void set_vec3_color(gs_eparam_t *p, const Color3 &c, bool to_linear);
 	static void set_float(gs_eparam_t *p, float v);
 	static void set_tex(gs_eparam_t *p, gs_texture_t *tex);

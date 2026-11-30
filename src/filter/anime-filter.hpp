@@ -25,6 +25,8 @@
 
 namespace ovfx {
 
+struct CameraShot;
+
 struct FilterInstanceInfo {
 	void *handle = nullptr;
 	std::string parent_name;
@@ -53,6 +55,11 @@ public:
 					       const std::string &layer_exposures, bool persist_to_obs = true);
 	// Captures current BG & FG textures for silky GPU linear-light layer crossfade right before swapping layers
 	static bool snapshot_layers_for_crossfade(void *handle, float duration_sec);
+
+	// Cinema 2.5D Camera Shot & Parallax Transition Controls (silky GPU motion curves)
+	static bool apply_camera_shot(void *handle, const CameraShot &shot, bool persist_to_obs = true);
+	static bool reset_camera_to_wide(void *handle, bool persist_to_obs = true);
+	static bool trigger_preset_transition_pulse(void *handle, float duration_override = -1.0f);
 
 	// Multi-scene lookup & 1-click attach helpers (call from UI thread)
 	static void *find_filter_on_source(obs_source_t *parent_source);
@@ -97,8 +104,30 @@ private:
 	float morph_duration_ = 0.0f;
 	uint64_t params_revision_ = 1;
 
+	struct CamPose {
+		float pan_x = 0.0f;
+		float pan_y = 0.0f;
+		float zoom = 1.0f;
+		float roll_deg = 0.0f;
+		float parallax = 0.65f;
+		float dof_rack = 0.0f;
+		float handheld = 0.0f;
+	};
+	CamPose cam_from_{};
+	CamPose cam_target_{};
+	float cam_anim_t_ = 1.0f;
+	float cam_anim_dur_ = 0.0f;
+	int cam_anim_style_ = 0;
+
+	float preset_trans_t_ = 1.0f;
+	float preset_trans_dur_ = 0.0f;
+	int preset_trans_style_ = 0;
+	TransitionFxState live_trans_fx_{};
+
 	// Render-thread snapshot & pre-parsed lookup caches (zero allocations during steady streaming!)
 	FxParams render_params_;
+	TransitionFxState render_trans_fx_{};
+	bool render_has_active_trans_ = false;
 	uint64_t render_revision_ = 0;
 	std::string cached_char_str_;
 	std::string cached_ui_str_;

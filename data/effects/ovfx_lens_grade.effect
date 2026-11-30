@@ -17,8 +17,15 @@ uniform texture2d lut_tex;         // Optional 2D strip 3D LUT texture
 uniform float2 texel_size;
 uniform float  aspect_ratio;
 uniform float  time_sec;
-uniform float2 uv_off_char;
-uniform float  uv_scale;
+uniform float4 cam_ch_m;
+uniform float2 cam_ch_t;
+
+// Cinema Camera Transition FX (velocity motion blur, radial zoom blur, anamorphic light leak, cinema dip)
+uniform float2 trans_motion_vec;
+uniform float  trans_zoom_blur;
+uniform float  trans_flash;
+uniform float  trans_dip;
+uniform float  trans_ca_boost;
 
 // Glow / Diffusion / Halation controls
 uniform float  need_glow;
@@ -171,14 +178,39 @@ float sample_char_alpha(float2 uv)
 	if (has_char_layer <= 0.5) {
 		return 0.0;
 	}
-	float s = max(uv_scale, 0.5);
-	float2 uv_ch = clamp((uv - 0.5) / s + 0.5 + uv_off_char, 0.0, 1.0);
-	float4 c = char_tex.Sample(linearClamp, uv_ch);
+	float2 d = uv - 0.5;
+	float2 uv_ch = float2(dot(d, cam_ch_m.xy), dot(d, cam_ch_m.zw)) + 0.5 + cam_ch_t;
+	float2 e = smoothstep(-0.001, 0.0015, uv_ch) * smoothstep(-0.001, 0.0015, 1.0 - uv_ch);
+	float m = e.x * e.y;
+	if (m <= 1e-4) {
+		return 0.0;
+	}
+	float4 c = char_tex.Sample(linearClamp, clamp(uv_ch, 0.0, 1.0));
 	float a = saturate(c.a);
 	if (a <= 1e-5 && max(max(c.r, c.g), c.b) > 1e-4) {
-		return 1.0;
+		return m;
 	}
-	return a;
+	return a * m;
+}
+
+float4 sample_scene_with_motion(float2 uv)
+{
+	float2 blur_v = trans_motion_vec + (uv - 0.5) * trans_zoom_blur;
+	float len2 = dot(blur_v, blur_v);
+	if (len2 <= 1e-8) {
+		return image.Sample(linearClamp, clamp(uv, 0.0, 1.0));
+	}
+	// Cap max blur displacement so fast whip pans stay creamy rather than streaky
+	float len = sqrt(len2);
+	if (len > 0.065) {
+		blur_v *= (0.065 / len);
+	}
+	float4 s0 = image.Sample(linearClamp, clamp(uv - blur_v, 0.0, 1.0)) * 0.14;
+	float4 s1 = image.Sample(linearClamp, clamp(uv - blur_v * 0.5, 0.0, 1.0)) * 0.22;
+	float4 s2 = image.Sample(linearClamp, clamp(uv, 0.0, 1.0)) * 0.28;
+	float4 s3 = image.Sample(linearClamp, clamp(uv + blur_v * 0.5, 0.0, 1.0)) * 0.22;
+	float4 s4 = image.Sample(linearClamp, clamp(uv + blur_v, 0.0, 1.0)) * 0.14;
+	return s0 + s1 + s2 + s3 + s4;
 }
 
 float3 blend_soft_light(float3 base, float3 blend)
@@ -535,6 +567,18 @@ float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, floa
 		col = max(lerp(float3(lum_sat, lum_sat, lum_sat), col, sat_eff), 0.0);
 	}
 
+	// Cinema Transition Light-Leak Flash & Velvet Dip (applied in linear HDR before filmic tonemap!)
+	if (trans_flash > 0.001) {
+		float streak = exp(-pow((uv.y - 0.46) * 2.8, 2.0));
+		float sweep_x = 0.55 + 0.45 * smoothstep(0.0, 1.0, uv.x);
+		float3 leak_col = lerp(float3(1.0, 0.90, 0.72), max(light_color, 0.15), 0.65);
+		col += leak_col * trans_flash * (0.22 + 0.58 * streak * sweep_x);
+	}
+	if (trans_dip > 0.001) {
+		float dip_gain = exp2(-saturate(trans_dip) * 1.65);
+		col = lerp(col * dip_gain, shadow_color * 0.04, saturate(trans_dip) * 0.35);
+	}
+
 	if (filmic_rolloff > 0.001) {
 		float3 mapped = cinema_anime_tonemap(col);
 		col = lerp(saturate(col), mapped, filmic_rolloff);
@@ -657,15 +701,16 @@ float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, floa
 float4 PSFinalUberGrade(VertData v_in) : TARGET
 {
 	float2 uv = v_in.uv;
-	float4 base_s = image.Sample(linearClamp, uv);
+	float4 base_s = sample_scene_with_motion(uv);
 	float3 col = max(base_s.rgb, 0.0);
 	float alpha_out = saturate(base_s.a);
 
-	if (ca_strength > 0.001) {
+	float eff_ca = ca_strength + trans_ca_boost;
+	if (eff_ca > 0.001) {
 		float2 delta = uv - 0.5;
 		float r = length(delta * float2(aspect_ratio, 1.0));
 		float edge_r = max(0.0, r - ca_center_guard * 0.55);
-		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * ca_strength * 0.032;
+		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * eff_ca * 0.032;
 		if (ca_shift > 1e-6) {
 			float2 dir = delta / max(length(delta), 1e-4);
 			float2 off_rb = dir * ca_shift;
@@ -772,12 +817,12 @@ float4 PSLensAndGrade(VertData v_in) : TARGET
 	}
 
 	float2 uv_clamped = clamp(uv, 0.0, 1.0);
-	float4 base_s = image.Sample(linearClamp, uv_clamped);
+	float4 base_s = sample_scene_with_motion(uv_clamped);
 	float3 col = max(base_s.rgb, 0.0);
 	float alpha_out = saturate(base_s.a);
 
 	float extra_ca = (fx_enabled > 0.5) ? (abs(fx_fisheye) * 0.35 + fx_signal_wave * 0.18) : 0.0;
-	float eff_ca = ca_strength + extra_ca;
+	float eff_ca = ca_strength + extra_ca + trans_ca_boost;
 	if (eff_ca > 0.001 || glitch_split > 0.0005) {
 		float2 delta = uv_clamped - 0.5;
 		float r = length(delta * float2(aspect_ratio, 1.0));

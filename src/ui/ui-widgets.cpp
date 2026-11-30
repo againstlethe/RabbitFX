@@ -23,6 +23,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QScreen>
+#include <QWheelEvent>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -752,6 +753,349 @@ void PresetCardButton::refreshStyle()
 	} else {
 		setStyleSheet(
 			"QFrame#ovfxPresetCard { background: #141822; border: 1px solid #242A3B; border-radius: 9px; }");
+	}
+}
+
+// =============================================================================
+// CameraFramingWidget (Interactive 16:9 Cinema Viewfinder with 2.5D Parallax Cues)
+// =============================================================================
+
+CameraFramingWidget::CameraFramingWidget(QWidget *parent) : QWidget(parent)
+{
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	setFixedHeight(144);
+	setCursor(Qt::OpenHandCursor);
+	setMouseTracking(true);
+	setToolTip(LQ("拖拽移动取景框 · 滚轮放大/缩小镜头 · 双击丝滑回全景",
+		      "Drag to pan viewfinder · Scroll wheel to zoom · Double-click to reset to Wide"));
+}
+
+void CameraFramingWidget::setCameraState(float pan_x, float pan_y, float zoom, float roll_deg, float parallax)
+{
+	pan_x_ = std::clamp(pan_x, -0.45f, 0.45f);
+	pan_y_ = std::clamp(pan_y, -0.45f, 0.45f);
+	zoom_ = std::clamp(zoom, 0.85f, 2.40f);
+	roll_deg_ = std::clamp(roll_deg, -15.0f, 15.0f);
+	parallax_ = std::clamp(parallax, 0.0f, 1.60f);
+	update();
+}
+
+QRectF CameraFramingWidget::stageRect() const
+{
+	const qreal pad = 6.0;
+	const qreal avail_w = std::max(40.0, static_cast<qreal>(width()) - pad * 2.0);
+	const qreal avail_h = std::max(24.0, static_cast<qreal>(height()) - pad * 2.0);
+	const qreal target_aspect = 16.0 / 9.0;
+	qreal sw = avail_w;
+	qreal sh = sw / target_aspect;
+	if (sh > avail_h) {
+		sh = avail_h;
+		sw = sh * target_aspect;
+	}
+	const qreal sx = (static_cast<qreal>(width()) - sw) * 0.5;
+	const qreal sy = (static_cast<qreal>(height()) - sh) * 0.5;
+	return QRectF(sx, sy, sw, sh);
+}
+
+void CameraFramingWidget::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing, true);
+
+	// Outer obsidian monitor housing
+	QRectF outer = rect().adjusted(1, 1, -1, -1);
+	p.setPen(QPen(QColor("#232B3E"), 1.0));
+	p.setBrush(QColor("#0B0E15"));
+	p.drawRoundedRect(outer, 9, 9);
+
+	const QRectF st = stageRect();
+	p.save();
+	QPainterPath clip;
+	clip.addRoundedRect(st, 6, 6);
+	p.setClipPath(clip);
+
+	// Full 16:9 canvas background gradient
+	QLinearGradient bg_grad(st.topLeft(), st.bottomRight());
+	bg_grad.setColorAt(0.0, QColor("#141926"));
+	bg_grad.setColorAt(1.0, QColor("#0E121C"));
+	p.fillRect(st, bg_grad);
+
+	// Rule-of-thirds grid on full canvas
+	p.setPen(QPen(QColor(148, 163, 184, 24), 1.0, Qt::DotLine));
+	for (int i = 1; i <= 2; ++i) {
+		qreal gx = st.left() + st.width() * (i / 3.0);
+		qreal gy = st.top() + st.height() * (i / 3.0);
+		p.drawLine(QPointF(gx, st.top()), QPointF(gx, st.bottom()));
+		p.drawLine(QPointF(st.left(), gy), QPointF(st.right(), gy));
+	}
+
+	// Subtle VTuber bust reference silhouette in canvas center so framing is immediately intuitive
+	{
+		const qreal cx = st.center().x();
+		const qreal head_r = st.height() * 0.135;
+		const qreal head_cy = st.top() + st.height() * 0.37;
+		p.setPen(Qt::NoPen);
+		p.setBrush(QColor(148, 163, 184, 34));
+		p.drawEllipse(QPointF(cx, head_cy), head_r, head_r * 1.06);
+
+		QPainterPath torso;
+		const qreal sh_w = st.width() * 0.17;
+		const qreal neck_y = head_cy + head_r * 0.92;
+		torso.moveTo(cx - sh_w, st.bottom());
+		torso.quadTo(cx - sh_w * 0.88, neck_y + st.height() * 0.08, cx - head_r * 0.45, neck_y);
+		torso.lineTo(cx + head_r * 0.45, neck_y);
+		torso.quadTo(cx + sh_w * 0.88, neck_y + st.height() * 0.08, cx + sh_w, st.bottom());
+		torso.closeSubpath();
+		p.drawPath(torso);
+	}
+
+	// Helper to draw a rotated camera plane box (shows BG / Char / FG 2.5D separation!)
+	auto draw_plane_box = [&](float plane_pan_x, float plane_pan_y, float plane_zoom, float plane_roll,
+				  const QPen &pen, const QColor &fill, bool draw_brackets) {
+		const qreal vw = st.width() / std::max(plane_zoom, 0.5f);
+		const qreal vh = st.height() / std::max(plane_zoom, 0.5f);
+		const qreal cx = st.left() + st.width() * (0.5 + plane_pan_x);
+		const qreal cy = st.top() + st.height() * (0.5 + plane_pan_y);
+
+		p.save();
+		p.translate(cx, cy);
+		p.rotate(-plane_roll);
+		QRectF r(-vw * 0.5, -vh * 0.5, vw, vh);
+		p.setPen(pen);
+		p.setBrush(fill);
+		p.drawRect(r);
+
+		if (draw_brackets) {
+			const qreal bl = std::min(11.0, std::min(vw, vh) * 0.22);
+			p.setPen(QPen(QColor("#7DD3FC"), 2.0, Qt::SolidLine, Qt::RoundCap));
+			// Top-left
+			p.drawLine(r.topLeft(), r.topLeft() + QPointF(bl, 0));
+			p.drawLine(r.topLeft(), r.topLeft() + QPointF(0, bl));
+			// Top-right
+			p.drawLine(r.topRight(), r.topRight() + QPointF(-bl, 0));
+			p.drawLine(r.topRight(), r.topRight() + QPointF(0, bl));
+			// Bottom-left
+			p.drawLine(r.bottomLeft(), r.bottomLeft() + QPointF(bl, 0));
+			p.drawLine(r.bottomLeft(), r.bottomLeft() + QPointF(0, -bl));
+			// Bottom-right
+			p.drawLine(r.bottomRight(), r.bottomRight() + QPointF(-bl, 0));
+			p.drawLine(r.bottomRight(), r.bottomRight() + QPointF(0, -bl));
+			// Center reticle
+			p.setPen(QPen(QColor(125, 211, 252, 165), 1.0));
+			p.drawLine(QPointF(-5, 0), QPointF(5, 0));
+			p.drawLine(QPointF(0, -5), QPointF(0, 5));
+		}
+		p.restore();
+	};
+
+	const bool has_motion = std::abs(pan_x_) > 0.004f || std::abs(pan_y_) > 0.004f ||
+				std::abs(zoom_ - 1.0f) > 0.01f || std::abs(roll_deg_) > 0.1f;
+	if (parallax_ > 0.05f && has_motion) {
+		const float p_norm = std::clamp(parallax_ * 0.72f, 0.0f, 1.0f);
+		const float bg_pan_k = std::max(0.18f, 1.0f - 0.42f * parallax_);
+		const float fg_pan_k = 1.0f + 0.62f * parallax_;
+		const float bg_zoom = std::max(0.6f, 1.0f + (zoom_ - 1.0f) * (1.0f - 0.24f * p_norm));
+		const float fg_zoom = std::max(0.6f, 1.0f + (zoom_ - 1.0f) * (1.0f + 0.38f * parallax_));
+
+		// BG parallax frame (indigo dashed)
+		draw_plane_box(pan_x_ * bg_pan_k, pan_y_ * bg_pan_k, bg_zoom, roll_deg_ * (1.0f - 0.14f * p_norm),
+			       QPen(QColor(129, 140, 248, 115), 1.0, Qt::DashLine), Qt::NoBrush, false);
+		// FG parallax frame (pink dashed)
+		draw_plane_box(pan_x_ * fg_pan_k, pan_y_ * fg_pan_k, fg_zoom, roll_deg_ * (1.0f + 0.14f * parallax_),
+			       QPen(QColor(244, 114, 182, 110), 1.0, Qt::DotLine), Qt::NoBrush, false);
+	}
+
+	// Main character camera viewfinder frame (bright cyan)
+	draw_plane_box(pan_x_, pan_y_, zoom_, roll_deg_, QPen(QColor("#38BDF8"), 1.5), QColor(56, 189, 248, 24), true);
+
+	// Top-left live HUD pill
+	QString hud = QString("%1×").arg(zoom_, 0, 'f', 2);
+	if (std::abs(roll_deg_) >= 0.1f) {
+		hud += QString("  %1°").arg(roll_deg_, 0, 'f', 1);
+	}
+	QFont hf = font();
+	hf.setPixelSize(10);
+	hf.setBold(true);
+	p.setFont(hf);
+	QFontMetrics fm(hf);
+	int hw = fm.horizontalAdvance(hud) + 12;
+	QRectF hud_rect(st.left() + 6, st.top() + 5, hw, 17);
+	p.setPen(Qt::NoPen);
+	p.setBrush(QColor(11, 14, 21, 195));
+	p.drawRoundedRect(hud_rect, 5, 5);
+	p.setPen(QColor("#7DD3FC"));
+	p.drawText(hud_rect, Qt::AlignCenter, hud);
+
+	// Bottom-right micro hint
+	QString hint = LQ("拖拽平移 · 滚轮缩放 · 双击回全景", "Drag pan · Wheel zoom · Dbl-click reset");
+	QFont sf = font();
+	sf.setPixelSize(9);
+	p.setFont(sf);
+	p.setPen(QColor(148, 163, 184, 150));
+	p.drawText(st.adjusted(6, 0, -6, -4), Qt::AlignRight | Qt::AlignBottom, hint);
+
+	p.restore();
+
+	// Crisp inner 16:9 bezel
+	p.setPen(QPen(QColor("#2D3850"), 1.0));
+	p.setBrush(Qt::NoBrush);
+	p.drawRoundedRect(st, 6, 6);
+}
+
+void CameraFramingWidget::mousePressEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton) {
+		dragging_ = true;
+		drag_start_pos_ = event->position();
+		drag_start_pan_x_ = pan_x_;
+		drag_start_pan_y_ = pan_y_;
+		setCursor(Qt::ClosedHandCursor);
+		event->accept();
+		return;
+	}
+	QWidget::mousePressEvent(event);
+}
+
+void CameraFramingWidget::mouseMoveEvent(QMouseEvent *event)
+{
+	if (dragging_) {
+		const QRectF st = stageRect();
+		const qreal dx = (event->position().x() - drag_start_pos_.x()) / std::max(st.width(), 1.0);
+		const qreal dy = (event->position().y() - drag_start_pos_.y()) / std::max(st.height(), 1.0);
+		pan_x_ = std::clamp(drag_start_pan_x_ + static_cast<float>(dx), -0.45f, 0.45f);
+		pan_y_ = std::clamp(drag_start_pan_y_ + static_cast<float>(dy), -0.45f, 0.45f);
+		update();
+		emit framingChanged(pan_x_, pan_y_, zoom_);
+		event->accept();
+		return;
+	}
+	QWidget::mouseMoveEvent(event);
+}
+
+void CameraFramingWidget::mouseReleaseEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton && dragging_) {
+		dragging_ = false;
+		setCursor(Qt::OpenHandCursor);
+		emit framingFinished();
+		event->accept();
+		return;
+	}
+	QWidget::mouseReleaseEvent(event);
+}
+
+void CameraFramingWidget::mouseDoubleClickEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton) {
+		dragging_ = false;
+		setCursor(Qt::OpenHandCursor);
+		emit resetRequested();
+		event->accept();
+		return;
+	}
+	QWidget::mouseDoubleClickEvent(event);
+}
+
+void CameraFramingWidget::wheelEvent(QWheelEvent *event)
+{
+	const int delta = event->angleDelta().y();
+	if (delta != 0) {
+		const float step = (delta > 0) ? 0.08f : -0.08f;
+		zoom_ = std::clamp(zoom_ + step, 0.85f, 2.40f);
+		update();
+		emit framingChanged(pan_x_, pan_y_, zoom_);
+		emit framingFinished();
+		event->accept();
+		return;
+	}
+	QWidget::wheelEvent(event);
+}
+
+// =============================================================================
+// CameraShotCardButton
+// =============================================================================
+
+CameraShotCardButton::CameraShotCardButton(const QString &id, const QString &name, const QString &meta,
+					   int hotkey_slot, QWidget *parent)
+	: QFrame(parent), id_(id)
+{
+	setObjectName("ovfxShotCard");
+	setCursor(Qt::PointingHandCursor);
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	setMinimumWidth(0);
+
+	auto *lay = new QVBoxLayout(this);
+	lay->setContentsMargins(8, 6, 8, 6);
+	lay->setSpacing(2);
+
+	auto *top = new QHBoxLayout();
+	top->setSpacing(5);
+
+	auto *title_lbl = new QLabel(name);
+	title_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	title_lbl->setStyleSheet("color: #F1F5F9; font-size: 11.5px; font-weight: bold; background: transparent;");
+	top->addWidget(title_lbl, 1);
+
+	if (hotkey_slot >= 1 && hotkey_slot <= 6) {
+		auto *hk = new QLabel(QString("#%1").arg(hotkey_slot));
+		hk->setStyleSheet(
+			"background: rgba(56, 189, 248, 0.16); color: #7DD3FC; font-size: 9.5px; font-weight: bold; "
+			"padding: 1px 5px; border-radius: 6px; font-family: Consolas, monospace;");
+		top->addWidget(hk);
+	}
+	lay->addLayout(top);
+
+	auto *meta_lbl = new QLabel(meta);
+	meta_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	meta_lbl->setStyleSheet(
+		"color: #8B95AB; font-size: 10px; font-family: Consolas, 'Segoe UI', monospace; background: transparent;");
+	lay->addWidget(meta_lbl);
+
+	refreshStyle();
+}
+
+void CameraShotCardButton::setSelected(bool selected)
+{
+	selected_ = selected;
+	refreshStyle();
+}
+
+void CameraShotCardButton::mousePressEvent(QMouseEvent *event)
+{
+	if (event->button() == Qt::LeftButton) {
+		emit clicked(id_);
+		event->accept();
+		return;
+	}
+	QFrame::mousePressEvent(event);
+}
+
+void CameraShotCardButton::enterEvent(QEnterEvent *event)
+{
+	hovered_ = true;
+	refreshStyle();
+	QFrame::enterEvent(event);
+}
+
+void CameraShotCardButton::leaveEvent(QEvent *event)
+{
+	hovered_ = false;
+	refreshStyle();
+	QFrame::leaveEvent(event);
+}
+
+void CameraShotCardButton::refreshStyle()
+{
+	if (selected_) {
+		setStyleSheet(
+			"QFrame#ovfxShotCard { background: rgba(56, 189, 248, 0.16); "
+			"border: 1.5px solid #38BDF8; border-radius: 8px; }");
+	} else if (hovered_) {
+		setStyleSheet(
+			"QFrame#ovfxShotCard { background: #1E2433; border: 1px solid #3B4763; border-radius: 8px; }");
+	} else {
+		setStyleSheet(
+			"QFrame#ovfxShotCard { background: #141822; border: 1px solid #242A3B; border-radius: 8px; }");
 	}
 }
 

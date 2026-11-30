@@ -58,6 +58,19 @@ struct PresetEntry {
 	FxParams params;
 };
 
+struct CameraShot {
+	std::string id;
+	std::string name;
+	float pan_x = 0.0f;
+	float pan_y = 0.0f;
+	float zoom = 1.0f;
+	float roll_deg = 0.0f;
+	float parallax = 0.65f;
+	float dof_rack = 0.0f;
+	float handheld = 0.0f;
+	std::string linked_preset_id; // Optional: trigger a lighting preset alongside this camera shot
+};
+
 class PresetManager {
 public:
 	static PresetManager &instance();
@@ -91,17 +104,31 @@ public:
 	bool auto_follow_scene() const;
 	void set_auto_follow_scene(bool enabled);
 
+	// Cinema 2.5D Camera Shot Presets (persisted in %LOCALAPPDATA%/rabbitfx/camera_shots.json)
+	static std::vector<CameraShot> default_camera_shots();
+	static std::string localized_shot_name(const CameraShot &shot);
+	const std::vector<CameraShot> &camera_shots() const;
+	const CameraShot *find_camera_shot_by_id(const std::string &id) const;
+	const CameraShot *camera_shot_at(size_t index) const;
+	void save_camera_shots(const std::vector<CameraShot> &shots);
+	void reset_default_camera_shots();
+
 private:
 	PresetManager() = default;
 	void scan_directory(const std::string &dir_path, bool is_builtin);
 	void ensure_scene_bindings_loaded() const;
 	void save_scene_bindings() const;
 	std::string scene_bindings_path() const;
+	void ensure_camera_shots_loaded() const;
+	void write_camera_shots_file() const;
+	std::string camera_shots_path() const;
 
 	std::vector<PresetEntry> presets_;
 	mutable bool scene_bindings_loaded_ = false;
 	mutable bool auto_follow_scene_ = true;
 	mutable std::unordered_map<std::string, std::unordered_map<std::string, std::string>> scene_bindings_;
+	mutable bool camera_shots_loaded_ = false;
+	mutable std::vector<CameraShot> camera_shots_;
 };
 
 } // namespace ovfx

@@ -863,4 +863,151 @@ void PresetManager::set_auto_follow_scene(bool enabled)
 	save_scene_bindings();
 }
 
+std::vector<CameraShot> PresetManager::default_camera_shots()
+{
+	return {
+		{"shot_wide", L("全景机位", "Wide Shot"), 0.0f, 0.0f, 1.00f, 0.0f, 0.65f, 0.0f, 0.0f, ""},
+		{"shot_medium", L("半身访谈", "Medium"), 0.0f, -0.07f, 1.28f, 0.0f, 0.75f, 3.0f, 0.06f, ""},
+		{"shot_closeup", L("表情特写", "Close-Up"), 0.0f, -0.14f, 1.68f, 0.0f, 0.95f, 8.5f, 0.10f, ""},
+		{"shot_left", L("左侧三分", "Left 1/3"), 0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, ""},
+		{"shot_right", L("右侧三分", "Right 1/3"), -0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, ""},
+		{"shot_dramatic", L("戏剧特写", "Dramatic"), 0.03f, -0.11f, 1.55f, -3.2f, 1.15f, 11.0f, 0.18f, ""},
+	};
+}
+
+std::string PresetManager::localized_shot_name(const CameraShot &shot)
+{
+	// Dynamic bilingual labels for unmodified built-in camera shots
+	if (shot.id == "shot_wide" && (shot.name == "全景机位" || shot.name == "Wide Shot" || shot.name.empty()))
+		return L("全景机位", "Wide Shot");
+	if (shot.id == "shot_medium" && (shot.name == "半身访谈" || shot.name == "Medium" || shot.name.empty()))
+		return L("半身访谈", "Medium");
+	if (shot.id == "shot_closeup" && (shot.name == "表情特写" || shot.name == "Close-Up" || shot.name.empty()))
+		return L("表情特写", "Close-Up");
+	if (shot.id == "shot_left" && (shot.name == "左侧三分" || shot.name == "Left 1/3" || shot.name.empty()))
+		return L("左侧三分", "Left 1/3");
+	if (shot.id == "shot_right" && (shot.name == "右侧三分" || shot.name == "Right 1/3" || shot.name.empty()))
+		return L("右侧三分", "Right 1/3");
+	if (shot.id == "shot_dramatic" && (shot.name == "戏剧特写" || shot.name == "Dramatic" || shot.name.empty()))
+		return L("戏剧特写", "Dramatic");
+	return shot.name;
+}
+
+std::string PresetManager::camera_shots_path() const
+{
+	QDir d(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation));
+	QString dir_path = d.filePath("rabbitfx");
+	QDir().mkpath(dir_path);
+	return QDir(dir_path).filePath("camera_shots.json").toStdString();
+}
+
+void PresetManager::ensure_camera_shots_loaded() const
+{
+	if (camera_shots_loaded_)
+		return;
+	camera_shots_loaded_ = true;
+	camera_shots_.clear();
+
+	QFile f(QString::fromStdString(camera_shots_path()));
+	if (f.open(QIODevice::ReadOnly)) {
+		QJsonParseError err{};
+		QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+		f.close();
+		if (err.error == QJsonParseError::NoError && doc.isObject()) {
+			QJsonArray arr = doc.object().value("shots").toArray();
+			for (const QJsonValue &v : arr) {
+				if (!v.isObject())
+					continue;
+				QJsonObject o = v.toObject();
+				CameraShot s;
+				s.id = o.value("id").toString("").trimmed().toStdString();
+				s.name = o.value("name").toString("").trimmed().toStdString();
+				if (s.id.empty())
+					continue;
+				s.pan_x = std::clamp(f_get(o, "pan_x", 0.0f), -0.45f, 0.45f);
+				s.pan_y = std::clamp(f_get(o, "pan_y", 0.0f), -0.45f, 0.45f);
+				s.zoom = std::clamp(f_get(o, "zoom", 1.0f), 0.85f, 2.40f);
+				s.roll_deg = std::clamp(f_get(o, "roll_deg", 0.0f), -15.0f, 15.0f);
+				s.parallax = std::clamp(f_get(o, "parallax", 0.65f), 0.0f, 1.60f);
+				s.dof_rack = std::clamp(f_get(o, "dof_rack", 0.0f), -8.0f, 24.0f);
+				s.handheld = std::clamp(f_get(o, "handheld", 0.0f), 0.0f, 1.0f);
+				s.linked_preset_id = o.value("linked_preset_id").toString("").trimmed().toStdString();
+				camera_shots_.push_back(std::move(s));
+			}
+		}
+	}
+
+	if (camera_shots_.empty()) {
+		camera_shots_ = default_camera_shots();
+	}
+}
+
+void PresetManager::write_camera_shots_file() const
+{
+	QJsonArray arr;
+	for (const auto &s : camera_shots_) {
+		QJsonObject o;
+		o["id"] = QString::fromStdString(s.id);
+		o["name"] = QString::fromStdString(s.name);
+		o["pan_x"] = static_cast<double>(s.pan_x);
+		o["pan_y"] = static_cast<double>(s.pan_y);
+		o["zoom"] = static_cast<double>(s.zoom);
+		o["roll_deg"] = static_cast<double>(s.roll_deg);
+		o["parallax"] = static_cast<double>(s.parallax);
+		o["dof_rack"] = static_cast<double>(s.dof_rack);
+		o["handheld"] = static_cast<double>(s.handheld);
+		if (!s.linked_preset_id.empty())
+			o["linked_preset_id"] = QString::fromStdString(s.linked_preset_id);
+		arr.append(o);
+	}
+
+	QJsonObject root;
+	root["schema"] = "rabbitfx/camera-shots/v1";
+	root["shots"] = arr;
+
+	QFile f(QString::fromStdString(camera_shots_path()));
+	if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+		f.close();
+	}
+}
+
+const std::vector<CameraShot> &PresetManager::camera_shots() const
+{
+	ensure_camera_shots_loaded();
+	return camera_shots_;
+}
+
+const CameraShot *PresetManager::find_camera_shot_by_id(const std::string &id) const
+{
+	ensure_camera_shots_loaded();
+	for (const auto &s : camera_shots_) {
+		if (s.id == id)
+			return &s;
+	}
+	return nullptr;
+}
+
+const CameraShot *PresetManager::camera_shot_at(size_t index) const
+{
+	ensure_camera_shots_loaded();
+	return (index < camera_shots_.size()) ? &camera_shots_[index] : nullptr;
+}
+
+void PresetManager::save_camera_shots(const std::vector<CameraShot> &shots)
+{
+	ensure_camera_shots_loaded();
+	camera_shots_ = shots;
+	if (camera_shots_.empty())
+		camera_shots_ = default_camera_shots();
+	write_camera_shots_file();
+}
+
+void PresetManager::reset_default_camera_shots()
+{
+	camera_shots_loaded_ = true;
+	camera_shots_ = default_camera_shots();
+	write_camera_shots_file();
+}
+
 } // namespace ovfx

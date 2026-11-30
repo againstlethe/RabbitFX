@@ -159,6 +159,7 @@ private:
 	gs_eparam_t *bokeh_p_bokeh_boost_ = nullptr;
 	gs_eparam_t *bokeh_p_input_is_srgb_ = nullptr;
 	gs_eparam_t *bokeh_p_layer_exposure_ev_ = nullptr;
+	gs_eparam_t *bokeh_p_cam_zero_oob_ = nullptr;
 	gs_eparam_t *def_p_image_ = nullptr;
 
 	std::unordered_map<int64_t, std::pair<uint32_t, uint32_t>> cached_item_sizes_;

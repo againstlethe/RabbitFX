@@ -297,6 +297,19 @@ void set_obs_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "spot_intensity", d.spot_intensity);
 	obs_data_set_default_double(s, "spot_beam_haze", d.spot_beam_haze);
 	set_default_color(s, "spot_color", d.spot_color);
+
+	obs_data_set_default_bool(s, "cam_enabled", d.cam_enabled);
+	obs_data_set_default_double(s, "cam_pan_x", d.cam_pan_x);
+	obs_data_set_default_double(s, "cam_pan_y", d.cam_pan_y);
+	obs_data_set_default_double(s, "cam_zoom", d.cam_zoom);
+	obs_data_set_default_double(s, "cam_roll_deg", d.cam_roll_deg);
+	obs_data_set_default_double(s, "cam_parallax", d.cam_parallax);
+	obs_data_set_default_double(s, "cam_dof_rack", d.cam_dof_rack);
+	obs_data_set_default_double(s, "cam_handheld", d.cam_handheld);
+	obs_data_set_default_int(s, "cam_transition_style", d.cam_transition_style);
+	obs_data_set_default_double(s, "cam_transition_dur", d.cam_transition_dur);
+	obs_data_set_default_bool(s, "cam_sync_preset_transition", d.cam_sync_preset_transition);
+	obs_data_set_default_string(s, "active_camera_shot_id", d.active_camera_shot_id.c_str());
 }
 
 FxParams load_from_obs_data(obs_data_t *s)
@@ -469,6 +482,31 @@ FxParams load_from_obs_data(obs_data_t *s)
 	p.spot_beam_haze = static_cast<float>(obs_data_get_double(s, "spot_beam_haze"));
 	p.spot_color = read_color(s, "spot_color", p.spot_color);
 
+	auto has_key = [&](const char *k) {
+		return obs_data_has_user_value(s, k) || obs_data_has_default_value(s, k);
+	};
+	p.cam_enabled = has_key("cam_enabled") ? obs_data_get_bool(s, "cam_enabled") : true;
+	p.cam_pan_x = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_pan_x")), -0.45f, 0.45f);
+	p.cam_pan_y = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_pan_y")), -0.45f, 0.45f);
+	p.cam_zoom = has_key("cam_zoom")
+			     ? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_zoom")), 0.85f, 2.40f)
+			     : 1.0f;
+	p.cam_roll_deg = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_roll_deg")), -15.0f, 15.0f);
+	p.cam_parallax = has_key("cam_parallax")
+				 ? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_parallax")), 0.0f, 1.60f)
+				 : 0.65f;
+	p.cam_dof_rack = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_dof_rack")), -8.0f, 24.0f);
+	p.cam_handheld = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_handheld")), 0.0f, 1.0f);
+	p.cam_transition_style = std::clamp(static_cast<int>(obs_data_get_int(s, "cam_transition_style")), 0, 5);
+	p.cam_transition_dur =
+		has_key("cam_transition_dur")
+			? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_transition_dur")), 0.15f, 3.50f)
+			: 0.95f;
+	p.cam_sync_preset_transition =
+		has_key("cam_sync_preset_transition") ? obs_data_get_bool(s, "cam_sync_preset_transition") : true;
+	const char *csid = obs_data_get_string(s, "active_camera_shot_id");
+	p.active_camera_shot_id = csid ? csid : "";
+
 	return p;
 }
 
@@ -626,6 +664,19 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	obs_data_set_double(s, "spot_intensity", p.spot_intensity);
 	obs_data_set_double(s, "spot_beam_haze", p.spot_beam_haze);
 	write_color(s, "spot_color", p.spot_color);
+
+	obs_data_set_bool(s, "cam_enabled", p.cam_enabled);
+	obs_data_set_double(s, "cam_pan_x", p.cam_pan_x);
+	obs_data_set_double(s, "cam_pan_y", p.cam_pan_y);
+	obs_data_set_double(s, "cam_zoom", p.cam_zoom);
+	obs_data_set_double(s, "cam_roll_deg", p.cam_roll_deg);
+	obs_data_set_double(s, "cam_parallax", p.cam_parallax);
+	obs_data_set_double(s, "cam_dof_rack", p.cam_dof_rack);
+	obs_data_set_double(s, "cam_handheld", p.cam_handheld);
+	obs_data_set_int(s, "cam_transition_style", p.cam_transition_style);
+	obs_data_set_double(s, "cam_transition_dur", p.cam_transition_dur);
+	obs_data_set_bool(s, "cam_sync_preset_transition", p.cam_sync_preset_transition);
+	obs_data_set_string(s, "active_camera_shot_id", p.active_camera_shot_id.c_str());
 }
 
 FxParams make_neutral_reset_params()
@@ -715,6 +766,16 @@ FxParams make_neutral_reset_params()
 	p.spot_outside_darkness = 0.0f;
 	p.spot_intensity = 0.0f;
 	p.spot_beam_haze = 0.0f;
+
+	p.cam_enabled = true;
+	p.cam_pan_x = 0.0f;
+	p.cam_pan_y = 0.0f;
+	p.cam_zoom = 1.0f;
+	p.cam_roll_deg = 0.0f;
+	p.cam_parallax = 0.65f;
+	p.cam_dof_rack = 0.0f;
+	p.cam_handheld = 0.0f;
+	p.active_camera_shot_id.clear();
 	return p;
 }
 
@@ -953,7 +1014,72 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.spot_beam_haze = lerpf(a.spot_beam_haze * asp, b.spot_beam_haze * bsp, s);
 	o.spot_color = lerp_color_active(a.spot_color, spot_on_a, b.spot_color, spot_on_b, s);
 
+	// Module 10: smooth 2.5D camera pose interpolation
+	o.cam_enabled = a.cam_enabled || b.cam_enabled;
+	float acam = a.cam_enabled ? 1.0f : 0.0f;
+	float bcam = b.cam_enabled ? 1.0f : 0.0f;
+	o.cam_pan_x = lerpf(a.cam_pan_x * acam, b.cam_pan_x * bcam, s);
+	o.cam_pan_y = lerpf(a.cam_pan_y * acam, b.cam_pan_y * bcam, s);
+	o.cam_zoom = lerpf(1.0f + (a.cam_zoom - 1.0f) * acam, 1.0f + (b.cam_zoom - 1.0f) * bcam, s);
+	o.cam_roll_deg = lerpf(a.cam_roll_deg * acam, b.cam_roll_deg * bcam, s);
+	o.cam_parallax = lerpf(a.cam_parallax, b.cam_parallax, s);
+	o.cam_dof_rack = lerpf(a.cam_dof_rack * acam, b.cam_dof_rack * bcam, s);
+	o.cam_handheld = lerpf(a.cam_handheld * acam, b.cam_handheld * bcam, s);
+
 	return o;
+}
+
+float eval_camera_curve(float t, int style)
+{
+	t = std::clamp(t, 0.0f, 1.0f);
+	if (t <= 0.0001f)
+		return 0.0f;
+	if (t >= 0.9999f)
+		return 1.0f;
+
+	switch (static_cast<CamTransitionStyle>(std::clamp(style, 0, 5))) {
+	case CamTransitionStyle::WhipPan: {
+		// Explosive cinema whip-pan S-curve: slow anticipation -> rapid mid-frame whip -> cushioned landing
+		return (t < 0.5f) ? (0.5f * std::pow(2.0f * t, 3.6f))
+				  : (1.0f - 0.5f * std::pow(2.0f * (1.0f - t), 3.6f));
+	}
+	case CamTransitionStyle::ElasticOvershoot: {
+		// Anime spring dolly: zero start/end velocity with ~6.9% graceful overshoot & velvety settle
+		float u = t * t * (3.0f - 2.0f * t);
+		float w = 1.0f - u;
+		float base = 1.0f - w * w * w;
+		float bump = 0.135f * std::sin(3.14159265f * u) * (4.0f * u * w);
+		return base + bump;
+	}
+	case CamTransitionStyle::SmoothDolly:
+	case CamTransitionStyle::RackFocus:
+	case CamTransitionStyle::LightLeak:
+	case CamTransitionStyle::CinemaDip:
+	default: {
+		// Velvety C2 quintic optical dolly with gentle ease-out deceleration tail
+		float u = 1.0f - std::pow(1.0f - t, 1.18f);
+		return u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
+	}
+	}
+}
+
+float eval_camera_velocity(float t, int style)
+{
+	t = std::clamp(t, 0.0f, 1.0f);
+	const float eps = 0.004f;
+	float t0 = std::max(0.0f, t - eps);
+	float t1 = std::min(1.0f, t + eps);
+	float dt = std::max(t1 - t0, 1e-4f);
+	return std::abs(eval_camera_curve(t1, style) - eval_camera_curve(t0, style)) / dt;
+}
+
+bool is_camera_pose_active(const FxParams &p)
+{
+	if (!p.cam_enabled)
+		return false;
+	return std::abs(p.cam_pan_x) > 0.0005f || std::abs(p.cam_pan_y) > 0.0005f ||
+	       std::abs(p.cam_zoom - 1.0f) > 0.0005f || std::abs(p.cam_roll_deg) > 0.01f ||
+	       std::abs(p.cam_dof_rack) > 0.01f || p.cam_handheld > 0.002f;
 }
 
 std::vector<std::string> split_source_list(const std::string &raw)

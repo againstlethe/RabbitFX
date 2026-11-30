@@ -101,8 +101,9 @@ void RenderGraph::cache_effect_params()
 	bokeh_p_.blur_radius = gp(eff_bokeh_, "blur_radius");
 	bokeh_p_.bokeh_boost = gp(eff_bokeh_, "bokeh_boost");
 	bokeh_p_.kawase_offset = gp(eff_bokeh_, "kawase_offset");
-	bokeh_p_.uv_offset = gp(eff_bokeh_, "uv_offset");
-	bokeh_p_.uv_scale = gp(eff_bokeh_, "uv_scale");
+	bokeh_p_.cam_m = gp(eff_bokeh_, "cam_m");
+	bokeh_p_.cam_t = gp(eff_bokeh_, "cam_t");
+	bokeh_p_.cam_zero_oob = gp(eff_bokeh_, "cam_zero_oob");
 	bokeh_p_.input_is_srgb = gp(eff_bokeh_, "input_is_srgb");
 
 	scene_p_.bg_tex = gp(eff_scene_lit_, "bg_tex");
@@ -122,10 +123,12 @@ void RenderGraph::cache_effect_params()
 	scene_p_.fg_is_linear = gp(eff_scene_lit_, "fg_is_linear");
 	scene_p_.need_bg_lit = gp(eff_scene_lit_, "need_bg_lit");
 	scene_p_.need_char_lit = gp(eff_scene_lit_, "need_char_lit");
-	scene_p_.uv_off_bg = gp(eff_scene_lit_, "uv_off_bg");
-	scene_p_.uv_off_char = gp(eff_scene_lit_, "uv_off_char");
-	scene_p_.uv_off_fg = gp(eff_scene_lit_, "uv_off_fg");
-	scene_p_.uv_scale = gp(eff_scene_lit_, "uv_scale");
+	scene_p_.cam_bg_m = gp(eff_scene_lit_, "cam_bg_m");
+	scene_p_.cam_bg_t = gp(eff_scene_lit_, "cam_bg_t");
+	scene_p_.cam_ch_m = gp(eff_scene_lit_, "cam_ch_m");
+	scene_p_.cam_ch_t = gp(eff_scene_lit_, "cam_ch_t");
+	scene_p_.cam_fg_m = gp(eff_scene_lit_, "cam_fg_m");
+	scene_p_.cam_fg_t = gp(eff_scene_lit_, "cam_fg_t");
 
 	scene_p_.bg_exposure_ev = gp(eff_scene_lit_, "bg_exposure_ev");
 	scene_p_.char_exposure_ev = gp(eff_scene_lit_, "char_exposure_ev");
@@ -191,8 +194,14 @@ void RenderGraph::cache_effect_params()
 	lens_p_.texel_size = gp(eff_lens_, "texel_size");
 	lens_p_.aspect_ratio = gp(eff_lens_, "aspect_ratio");
 	lens_p_.time_sec = gp(eff_lens_, "time_sec");
-	lens_p_.uv_off_char = gp(eff_lens_, "uv_off_char");
-	lens_p_.uv_scale = gp(eff_lens_, "uv_scale");
+	lens_p_.cam_ch_m = gp(eff_lens_, "cam_ch_m");
+	lens_p_.cam_ch_t = gp(eff_lens_, "cam_ch_t");
+
+	lens_p_.trans_motion_vec = gp(eff_lens_, "trans_motion_vec");
+	lens_p_.trans_zoom_blur = gp(eff_lens_, "trans_zoom_blur");
+	lens_p_.trans_flash = gp(eff_lens_, "trans_flash");
+	lens_p_.trans_dip = gp(eff_lens_, "trans_dip");
+	lens_p_.trans_ca_boost = gp(eff_lens_, "trans_ca_boost");
 
 	lens_p_.need_glow = gp(eff_lens_, "need_glow");
 	lens_p_.has_char_layer = gp(eff_lens_, "has_char_layer");
@@ -483,6 +492,15 @@ void RenderGraph::set_vec3(gs_eparam_t *p, float x, float y, float z)
 	}
 }
 
+void RenderGraph::set_vec4(gs_eparam_t *p, float x, float y, float z, float w)
+{
+	if (p) {
+		struct vec4 v;
+		vec4_set(&v, x, y, z, w);
+		gs_effect_set_vec4(p, &v);
+	}
+}
+
 Color3 RenderGraph::srgb_color_to_linear(const Color3 &c)
 {
 	auto f = [](float v) -> float {
@@ -511,7 +529,7 @@ void RenderGraph::set_tex(gs_eparam_t *p, gs_texture_t *tex)
 }
 
 float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, uint32_t height, const FxParams &params,
-			  float elapsed_time_sec)
+			  float elapsed_time_sec, const TransitionFxState &trans_fx)
 {
 	if (!effects_loaded_ || width == 0 || height == 0)
 		return 0.0f;
@@ -534,11 +552,89 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	const float light_dx = std::cos(rad);
 	const float light_dy = -std::sin(rad);
 
-	// Vivid 2.5D Opposing-Plane Cinema Breathing Parallax (works even without DoF blur enabled!)
-	float bg_bx = 0.0f, bg_by = 0.0f;
-	float ch_bx = 0.0f, ch_by = 0.0f;
-	float fg_bx = 0.0f, fg_by = 0.0f;
-	float overscan = 1.0f;
+	// =========================================================================
+	// TRUE 2.5D MULTI-PLANE CINEMA CAMERA + PARALLAX + HANDHELD + BREATHING
+	// Computes exact aspect-corrected 2x2 affine inverse UV matrices per depth plane:
+	// - BG Plane: moves slower & zooms gentler, with automatic overscan guard (zero black corners!)
+	// - Character Plane: 1:1 focus subject with clean OOB alpha fade
+	// - FG Plane: moves faster & zooms stronger for dramatic 2.5D depth parallax
+	// - UI Bypass layers remain 100% locked to screen coordinates
+	// =========================================================================
+	struct CamPlane2D {
+		float m00 = 1.0f;
+		float m01 = 0.0f;
+		float m10 = 0.0f;
+		float m11 = 1.0f;
+		float tx = 0.0f;
+		float ty = 0.0f;
+	};
+	auto make_cam_plane = [](float scale, float roll_rad, float tx, float ty, float asp,
+				 bool auto_overscan_cover) -> CamPlane2D {
+		const float safe_asp = std::max(asp, 0.25f);
+		float s = std::max(scale, 0.45f);
+		const float cr = std::cos(roll_rad);
+		const float sr = std::sin(roll_rad);
+		if (auto_overscan_cover) {
+			tx = std::clamp(tx, -0.42f, 0.42f);
+			ty = std::clamp(ty, -0.42f, 0.42f);
+			const float hx = 0.5f * (std::abs(cr) + std::abs(sr) / safe_asp);
+			const float hy = 0.5f * (std::abs(sr) * safe_asp + std::abs(cr));
+			const float avail_x = std::max(0.08f, 0.5f - std::abs(tx));
+			const float avail_y = std::max(0.08f, 0.5f - std::abs(ty));
+			const float min_s = std::max(hx / avail_x, hy / avail_y);
+			if (s < min_s)
+				s = min_s;
+		}
+		const float c = cr / s;
+		const float sn = sr / s;
+		return {c, -sn / safe_asp, sn * safe_asp, c, tx, ty};
+	};
+
+	const bool cam_on = params.cam_enabled;
+	float cam_px = cam_on ? params.cam_pan_x : 0.0f;
+	float cam_py = cam_on ? params.cam_pan_y : 0.0f;
+	float cam_zm = cam_on ? std::clamp(params.cam_zoom, 0.75f, 2.60f) : 1.0f;
+	float cam_rl_deg = cam_on ? params.cam_roll_deg : 0.0f;
+	const float cam_par = std::clamp(params.cam_parallax, 0.0f, 1.60f);
+
+	// Organic cinema handheld micro-drift (multi-harmonic irrational Lissajous -> zero robotic loop!)
+	if (cam_on && params.cam_handheld > 0.001f) {
+		const float h = std::clamp(params.cam_handheld, 0.0f, 1.0f);
+		const float t = elapsed_time_sec;
+		cam_px += (std::sin(t * 0.73f) * 0.55f + std::sin(t * 1.61f + 1.3f) * 0.30f +
+			   std::sin(t * 2.89f + 2.7f) * 0.15f) *
+			  h * 0.011f;
+		cam_py += (std::cos(t * 0.61f + 0.5f) * 0.58f + std::sin(t * 1.37f + 2.1f) * 0.28f +
+			   std::cos(t * 2.43f + 0.8f) * 0.14f) *
+			  h * 0.0085f;
+		cam_rl_deg += (std::sin(t * 0.53f + 1.1f) * 0.65f + std::cos(t * 1.29f + 0.3f) * 0.35f) * h * 0.65f;
+	}
+
+	// Synchronized 2.5D parallax breath during lighting preset / scene transitions
+	cam_px += trans_fx.pan_breath_x;
+	cam_zm = std::max(0.75f, cam_zm * (1.0f + trans_fx.dolly_breath));
+
+	// Plane depth multipliers (higher cam_parallax => deeper separation between BG, Char, and FG!)
+	const float p_norm = std::clamp(cam_par * 0.72f, 0.0f, 1.0f);
+	const float bg_pan_k = std::max(0.18f, 1.0f - 0.42f * cam_par);
+	const float fg_pan_k = 1.0f + 0.62f * cam_par;
+	const float bg_zoom_k = 1.0f - 0.24f * p_norm;
+	const float fg_zoom_k = 1.0f + 0.38f * cam_par;
+	const float bg_roll_k = 1.0f - 0.14f * p_norm;
+	const float fg_roll_k = 1.0f + 0.14f * cam_par;
+
+	float bg_tx = cam_px * bg_pan_k;
+	float bg_ty = cam_py * bg_pan_k;
+	float ch_tx = cam_px;
+	float ch_ty = cam_py;
+	float fg_tx = cam_px * fg_pan_k;
+	float fg_ty = cam_py * fg_pan_k;
+
+	float bg_scale = std::max(0.55f, 1.0f + (cam_zm - 1.0f) * bg_zoom_k);
+	float ch_scale = std::max(0.55f, cam_zm);
+	float fg_scale = std::max(0.55f, 1.0f + (cam_zm - 1.0f) * fg_zoom_k);
+
+	// Compose optional ambient breathing parallax (Module 2) cleanly on top of Cinema Camera
 	if (params.parallax_enabled && params.parallax_amount > 0.001f) {
 		const float pt = elapsed_time_sec * std::max(params.parallax_speed, 0.05f);
 		const float amp = std::clamp(params.parallax_amount, 0.0f, 1.5f);
@@ -546,15 +642,23 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 			(std::sin(pt * 0.95f) * 0.72f + std::sin(pt * 1.73f + 0.9f) * 0.28f) * amp * 0.022f;
 		const float sway_y =
 			(std::cos(pt * 0.78f + 0.4f) * 0.68f + std::sin(pt * 1.41f) * 0.32f) * amp * 0.016f;
-		// Far BG glides opposite camera sway; Character gently breathes near center; FG glides strongly forward!
-		bg_bx = -sway_x * 0.78f;
-		bg_by = -sway_y * 0.72f;
-		ch_bx = sway_x * 0.14f;
-		ch_by = sway_y * 0.12f;
-		fg_bx = sway_x * 1.65f;
-		fg_by = sway_y * 1.45f;
-		overscan = 1.0f + amp * 0.082f;
+		bg_tx -= sway_x * 0.78f;
+		bg_ty -= sway_y * 0.72f;
+		ch_tx += sway_x * 0.14f;
+		ch_ty += sway_y * 0.12f;
+		fg_tx += sway_x * 1.65f;
+		fg_ty += sway_y * 1.45f;
+		const float breath_ov = 1.0f + amp * 0.082f;
+		bg_scale *= breath_ov;
+		ch_scale *= breath_ov;
+		fg_scale *= breath_ov;
 	}
+
+	const float roll_rad = cam_rl_deg * (kPi / 180.0f);
+	const bool bg_needs_overscan = buckets.has_bg;
+	const CamPlane2D cam_bg = make_cam_plane(bg_scale, roll_rad * bg_roll_k, bg_tx, bg_ty, aspect, bg_needs_overscan);
+	const CamPlane2D cam_ch = make_cam_plane(ch_scale, roll_rad, ch_tx, ch_ty, aspect, false);
+	const CamPlane2D cam_fg = make_cam_plane(fg_scale, roll_rad * fg_roll_k, fg_tx, fg_ty, aspect, false);
 
 	gs_texture_t *raw_bg = buckets.has_bg && buckets.bg ? buckets.bg : dummy_black_tex_;
 	gs_texture_t *raw_bg_bypass =
@@ -647,7 +751,8 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	// OPTIONAL SUB-RES PASSES: 2-Stage Photographic Iris Aperture Blur (BG & FG) + 1/16 BG Env
 	// =========================================================================
 	auto run_iris_aperture_blur = [&](gs_texture_t *raw_src, ManagedRT &out_slot, float blur_px, float boost,
-					  float px_off_x, float px_off_y, gs_texture_t *&out_tex, bool &out_linear) {
+					  const CamPlane2D &cam, bool zero_oob, gs_texture_t *&out_tex,
+					  bool &out_linear) {
 		// Keep full-res below 2.2 px so transitioning blur from 0.0 -> 8.0 px has ZERO half-res sharpness pop!
 		const uint32_t dof_div =
 			(blur_px < 2.2f)
@@ -665,8 +770,9 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 			if (begin_pass(pre_rt, dw, dh)) {
 				set_tex(bokeh_p_.image, raw_src);
 				set_vec2(bokeh_p_.texel_size, 1.0f / static_cast<float>(dw), 1.0f / static_cast<float>(dh));
-				set_vec2(bokeh_p_.uv_offset, px_off_x, px_off_y);
-				set_float(bokeh_p_.uv_scale, overscan);
+				set_vec4(bokeh_p_.cam_m, cam.m00, cam.m01, cam.m10, cam.m11);
+				set_vec2(bokeh_p_.cam_t, cam.tx, cam.ty);
+				set_float(bokeh_p_.cam_zero_oob, zero_oob ? 1.0f : 0.0f);
 				set_float(bokeh_p_.input_is_srgb, 1.0f);
 				end_pass(pre_rt, eff_bokeh_, "IrisPreDown", dw, dh);
 				iris_in = gs_texrender_get_texture(pre_rt);
@@ -681,27 +787,42 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 			set_vec2(bokeh_p_.texel_size, 1.0f / static_cast<float>(dw), 1.0f / static_cast<float>(dh));
 			set_float(bokeh_p_.blur_radius, (blur_px * res_scale) / static_cast<float>(dof_div));
 			set_float(bokeh_p_.bokeh_boost, boost);
-			set_vec2(bokeh_p_.uv_offset, iris_in_srgb ? px_off_x : 0.0f, iris_in_srgb ? px_off_y : 0.0f);
-			set_float(bokeh_p_.uv_scale, iris_in_srgb ? overscan : 1.0f);
+			if (iris_in_srgb) {
+				set_vec4(bokeh_p_.cam_m, cam.m00, cam.m01, cam.m10, cam.m11);
+				set_vec2(bokeh_p_.cam_t, cam.tx, cam.ty);
+				set_float(bokeh_p_.cam_zero_oob, zero_oob ? 1.0f : 0.0f);
+			} else {
+				set_vec4(bokeh_p_.cam_m, 1.0f, 0.0f, 0.0f, 1.0f);
+				set_vec2(bokeh_p_.cam_t, 0.0f, 0.0f);
+				set_float(bokeh_p_.cam_zero_oob, 0.0f);
+			}
 			set_float(bokeh_p_.input_is_srgb, iris_in_srgb ? 1.0f : 0.0f);
 			end_pass(rt, eff_bokeh_, bokeh_tech, dw, dh);
 			out_tex = gs_texrender_get_texture(rt);
 			out_linear = true;
 		}
+		set_float(bokeh_p_.cam_zero_oob, 0.0f);
 	};
+
+	const float cam_bg_rack = (cam_on ? params.cam_dof_rack : 0.0f) + trans_fx.extra_dof_px;
+	const float eff_bg_blur =
+		std::clamp((params.depth_enabled ? params.bg_blur_radius : 0.0f) + cam_bg_rack, 0.0f, 36.0f);
+	const float eff_fg_blur =
+		std::clamp((params.depth_enabled ? params.fg_blur_radius : 0.0f) + trans_fx.extra_dof_px * 0.65f, 0.0f,
+			   36.0f);
 
 	gs_texture_t *bg_input_tex = raw_bg;
 	bool bg_is_linear = false;
-	if (eff_has_bg && !buckets.bg_blur_handled && params.depth_enabled && params.bg_blur_radius > 0.05f &&
-	    buckets.is_scene_mode && buckets.has_character) {
-		run_iris_aperture_blur(raw_bg, bg_dof_, params.bg_blur_radius, params.bg_bokeh_boost, bg_bx, bg_by,
+	if (eff_has_bg && !buckets.bg_blur_handled && eff_bg_blur > 0.05f && buckets.is_scene_mode &&
+	    buckets.has_character) {
+		run_iris_aperture_blur(raw_bg, bg_dof_, eff_bg_blur, params.bg_bokeh_boost, cam_bg, false,
 				       bg_input_tex, bg_is_linear);
 	}
 
 	gs_texture_t *fg_input_tex = raw_fg;
 	bool fg_is_linear = false;
-	if (eff_has_fg && !buckets.fg_blur_handled && params.depth_enabled && params.fg_blur_radius > 0.05f) {
-		run_iris_aperture_blur(raw_fg, fg_dof_, params.fg_blur_radius, params.fg_bokeh_boost, fg_bx, fg_by,
+	if (eff_has_fg && !buckets.fg_blur_handled && eff_fg_blur > 0.05f) {
+		run_iris_aperture_blur(raw_fg, fg_dof_, eff_fg_blur, params.fg_bokeh_boost, cam_fg, true,
 				       fg_input_tex, fg_is_linear);
 	}
 
@@ -725,8 +846,9 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 				set_tex(bokeh_p_.image, src_env);
 				set_vec2(bokeh_p_.texel_size, 1.0f / static_cast<float>(mw), 1.0f / static_cast<float>(mh));
 				set_float(bokeh_p_.kawase_offset, 1.35f);
-				set_vec2(bokeh_p_.uv_offset, bg_bx, bg_by);
-				set_float(bokeh_p_.uv_scale, overscan);
+				set_vec4(bokeh_p_.cam_m, cam_bg.m00, cam_bg.m01, cam_bg.m10, cam_bg.m11);
+				set_vec2(bokeh_p_.cam_t, cam_bg.tx, cam_bg.ty);
+				set_float(bokeh_p_.cam_zero_oob, 0.0f);
 				set_float(bokeh_p_.input_is_srgb, src_is_srgb ? 1.0f : 0.0f);
 				end_pass(rt, eff_bokeh_, "BgEnvDown", mw, mh);
 				src_env = gs_texrender_get_texture(rt);
@@ -788,10 +910,12 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		set_float(scene_p_.fg_is_linear, fg_is_linear ? 1.0f : 0.0f);
 		set_float(scene_p_.need_bg_lit, need_bg_lit ? 1.0f : 0.0f);
 		set_float(scene_p_.need_char_lit, need_char_lit ? 1.0f : 0.0f);
-		set_vec2(scene_p_.uv_off_bg, bg_bx, bg_by);
-		set_vec2(scene_p_.uv_off_char, ch_bx, ch_by);
-		set_vec2(scene_p_.uv_off_fg, fg_bx, fg_by);
-		set_float(scene_p_.uv_scale, overscan);
+		set_vec4(scene_p_.cam_bg_m, cam_bg.m00, cam_bg.m01, cam_bg.m10, cam_bg.m11);
+		set_vec2(scene_p_.cam_bg_t, cam_bg.tx, cam_bg.ty);
+		set_vec4(scene_p_.cam_ch_m, cam_ch.m00, cam_ch.m01, cam_ch.m10, cam_ch.m11);
+		set_vec2(scene_p_.cam_ch_t, cam_ch.tx, cam_ch.ty);
+		set_vec4(scene_p_.cam_fg_m, cam_fg.m00, cam_fg.m01, cam_fg.m10, cam_fg.m11);
+		set_vec2(scene_p_.cam_fg_t, cam_fg.tx, cam_fg.ty);
 
 		set_float(scene_p_.bg_exposure_ev, params.bg_exposure);
 		set_float(scene_p_.char_exposure_ev, params.char_exposure);
@@ -976,8 +1100,8 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		set_tex(lens_p_.bloom_wide_tex, bloom_wide_tex);
 		set_tex(lens_p_.diffusion_tex, diff_out_tex);
 
-		set_vec2(lens_p_.uv_off_char, ch_bx, ch_by);
-		set_float(lens_p_.uv_scale, overscan);
+		set_vec4(lens_p_.cam_ch_m, cam_ch.m00, cam_ch.m01, cam_ch.m10, cam_ch.m11);
+		set_vec2(lens_p_.cam_ch_t, cam_ch.tx, cam_ch.ty);
 		set_float(lens_p_.aspect_ratio, aspect);
 		set_float(lens_p_.time_sec, elapsed_time_sec);
 
@@ -1052,6 +1176,16 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	set_vec2(lens_p_.texel_size, 1.0f / fw, 1.0f / fh);
 	set_float(lens_p_.aspect_ratio, aspect);
 	set_float(lens_p_.time_sec, elapsed_time_sec);
+	set_vec3_color(lens_p_.light_color, params.light_color, true);
+
+	// Cinema 2.5D camera & preset transition FX (velocity motion blur, radial zoom blur, light leak, velvet dip, CA boost)
+	const float single_layer_rack_blur =
+		(!eff_has_bg && trans_fx.extra_dof_px > 0.05f) ? std::min(0.45f, trans_fx.extra_dof_px * 0.028f) : 0.0f;
+	set_vec2(lens_p_.trans_motion_vec, trans_fx.motion_vx, trans_fx.motion_vy);
+	set_float(lens_p_.trans_zoom_blur, std::clamp(trans_fx.zoom_blur + single_layer_rack_blur, 0.0f, 1.0f));
+	set_float(lens_p_.trans_flash, std::clamp(trans_fx.flash, 0.0f, 1.6f));
+	set_float(lens_p_.trans_dip, std::clamp(trans_fx.dip, 0.0f, 1.0f));
+	set_float(lens_p_.trans_ca_boost, std::clamp(trans_fx.ca_boost, 0.0f, 1.6f));
 
 	set_float(lens_p_.ca_strength, params.lens_enabled ? params.chromatic_aberration : 0.0f);
 	set_float(lens_p_.ca_center_guard, params.ca_center_guard);
@@ -1350,6 +1484,20 @@ bool RenderGraph::analyze_scene_for_auto_adapt(const SceneBucketTextures &bucket
 	p.ab_compare_enabled = base_params.ab_compare_enabled;
 	p.ab_split_pos = base_params.ab_split_pos;
 	p.active_preset_id.clear();
+
+	// Preserve user's 2.5D cinema camera framing & transition settings
+	p.cam_enabled = base_params.cam_enabled;
+	p.cam_pan_x = base_params.cam_pan_x;
+	p.cam_pan_y = base_params.cam_pan_y;
+	p.cam_zoom = base_params.cam_zoom;
+	p.cam_roll_deg = base_params.cam_roll_deg;
+	p.cam_parallax = base_params.cam_parallax;
+	p.cam_dof_rack = base_params.cam_dof_rack;
+	p.cam_handheld = base_params.cam_handheld;
+	p.cam_transition_style = base_params.cam_transition_style;
+	p.cam_transition_dur = base_params.cam_transition_dur;
+	p.cam_sync_preset_transition = base_params.cam_sync_preset_transition;
+	p.active_camera_shot_id = base_params.active_camera_shot_id;
 
 	p.master_strength = 1.0f;
 	p.light_angle_deg = std::round(light_angle);

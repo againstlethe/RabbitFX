@@ -67,6 +67,15 @@ enum class QualityTier : int {
 	Cinema = 2,
 };
 
+enum class CamTransitionStyle : int {
+	SmoothDolly = 0,      // 丝滑推拉 (C2 quintic ease + subtle 180-deg velocity blur)
+	WhipPan = 1,          // 电影甩镜 (Punchy S-curve + strong directional/zoom motion blur + edge CA)
+	RackFocus = 2,        // 失焦转场 (Organic lens defocus breath mid-cut + crisp settle)
+	ElasticOvershoot = 3, // 弹性推镜 (Anime ~7% spring overshoot & soft settle)
+	LightLeak = 4,        // 眩光扫镜 (Warm/key-light anamorphic streak kiss in linear HDR)
+	CinemaDip = 5,        // 柔和暗幕 (Dark-velvet exposure dip + 2.5D parallax dolly)
+};
+
 struct FxParams {
 	// --- Global & Layer Binding ---
 	std::string character_sources;
@@ -230,6 +239,20 @@ struct FxParams {
 	float spot_intensity = 0.65f;        // 0.0 .. 1.60: 圈内聚光提亮与染色
 	float spot_beam_haze = 0.20f;        // 0.0 .. 1.20: 顶部柔和空气光锥微雾
 	Color3 spot_color = {1.0f, 0.86f, 0.64f};
+
+	// --- Module 10: Cinema 2.5D Multi-Plane Camera & Parallax Transitions (电影视差运镜与转场) ---
+	bool cam_enabled = true;
+	float cam_pan_x = 0.0f;                  // -0.45 .. +0.45: 水平取景偏移 (右移取景窗 -> 人物居左)
+	float cam_pan_y = 0.0f;                  // -0.45 .. +0.45: 垂直取景偏移 (负值上移 -> 特写头部)
+	float cam_zoom = 1.0f;                   // 0.85 .. 2.40: 镜头推拉倍率
+	float cam_roll_deg = 0.0f;               // -15.0 .. +15.0: 荷兰角旋转 (度)
+	float cam_parallax = 0.65f;              // 0.00 .. 1.60: 2.5D 背景/人物/前景视差深度
+	float cam_dof_rack = 0.0f;               // -8.0 .. +24.0: 机位联动背景虚化增量 (px)
+	float cam_handheld = 0.0f;               // 0.00 .. 1.00: 电影手持呼吸微晃
+	int cam_transition_style = 0;            // 0..5 (CamTransitionStyle)
+	float cam_transition_dur = 0.95f;        // 0.15 .. 3.50: 运镜与转场时长 (秒)
+	bool cam_sync_preset_transition = true;  // 切换滤镜预设/场景时同步播放丝滑 2.5D 视差转场脉冲
+	std::string active_camera_shot_id;       // 当前激活的镜头机位 ID
 };
 
 void set_obs_defaults(obs_data_t *settings);
@@ -237,6 +260,9 @@ FxParams load_from_obs_data(obs_data_t *settings);
 void save_to_obs_data(const FxParams &p, obs_data_t *settings);
 FxParams make_neutral_reset_params();
 FxParams lerp_params(const FxParams &from, const FxParams &to, float t);
+float eval_camera_curve(float t, int style);
+float eval_camera_velocity(float t, int style);
+bool is_camera_pose_active(const FxParams &p);
 
 std::vector<std::string> split_source_list(const std::string &raw);
 std::string join_source_list(const std::vector<std::string> &items);

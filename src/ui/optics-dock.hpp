@@ -53,6 +53,8 @@ public slots:
 	void refreshPresets();
 	void refreshSceneItems();
 	void refreshSceneBindings();
+	void refreshCameraShots();
+	void triggerCameraShotHotkey(int slot);
 	void onObsSceneChanged();
 	void onObsSceneListChanged();
 	void updateTelemetry();
@@ -97,6 +99,7 @@ private:
 
 	void buildUi();
 	QWidget *buildQuickTab();
+	QWidget *buildCameraTab();
 	QWidget *buildFineTuneTab();
 	QWidget *buildLayersAndSettingsTab();
 
@@ -113,6 +116,13 @@ private:
 	void rebuildPresetCardGrid(int columns);
 	void rebuildPresetActionBar(bool compact);
 	void updatePresetCardSelection();
+	void updateCameraShotSelection();
+	void applyCameraShotToHandle(void *handle, const CameraShot &shot, bool is_active_ui, bool record_undo);
+	void onCameraShotCardClicked(const QString &shot_id);
+	void onSaveCameraShotClicked();
+	void onResetCameraWideClicked();
+	void onDeleteCameraShotClicked();
+	void onResetDefaultCameraShotsClicked();
 
 	void loadSelectedInstanceToUi();
 	void pushUiParamsToFilter(bool morph = false, bool persist = true);
@@ -221,7 +231,13 @@ private:
 	uint64_t asset_req_gen_ = 0;
 	std::vector<PresetAssetLayer> last_studio_layers_;
 
-	// Tab 2: 精细打光
+	// Tab 2: 映画运镜与视差转场
+	QGridLayout *camera_shot_grid_ = nullptr;
+	std::vector<CameraShotCardButton *> camera_shot_cards_;
+	QComboBox *cam_transition_combo_ = nullptr;
+	CameraFramingWidget *cam_framing_widget_ = nullptr;
+
+	// Tab 3: 精细打光
 	QBoxLayout *rig_layout_ = nullptr;
 	LightDialWidget *light_dial_ = nullptr;
 	QLineEdit *lut_path_edit_ = nullptr;

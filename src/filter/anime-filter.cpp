@@ -96,6 +96,9 @@ bool compute_is_passthrough(const FxParams &p, bool has_layer_overrides)
 	if (p.spot_enabled && (nz(p.spot_outside_darkness) || nz(p.spot_intensity) || nz(p.spot_beam_haze)))
 		return false;
 
+	if (is_camera_pose_active(p))
+		return false;
+
 	return true;
 }
 
@@ -160,6 +163,20 @@ bool on_preset_prop_changed(obs_properties_t *, obs_property_t *, obs_data_t *se
 	next.ab_split_pos = cur.ab_split_pos;
 	next.morph_duration = cur.morph_duration;
 	next.active_preset_id = entry->id;
+
+	// Preserve user's 2.5D cinema camera framing & transition settings when switching lighting presets
+	next.cam_enabled = cur.cam_enabled;
+	next.cam_pan_x = cur.cam_pan_x;
+	next.cam_pan_y = cur.cam_pan_y;
+	next.cam_zoom = cur.cam_zoom;
+	next.cam_roll_deg = cur.cam_roll_deg;
+	next.cam_parallax = cur.cam_parallax;
+	next.cam_dof_rack = cur.cam_dof_rack;
+	next.cam_handheld = cur.cam_handheld;
+	next.cam_transition_style = cur.cam_transition_style;
+	next.cam_transition_dur = cur.cam_transition_dur;
+	next.cam_sync_preset_transition = cur.cam_sync_preset_transition;
+	next.active_camera_shot_id = cur.active_camera_shot_id;
 	save_to_obs_data(next, settings);
 	return false;
 }
@@ -235,6 +252,14 @@ void AnimeFilter::sync_from_settings(obs_data_t *settings)
 	morph_target_ = loaded;
 	morph_progress_ = 1.0f;
 	morph_duration_ = 0.0f;
+	cam_from_ = {loaded.cam_pan_x, loaded.cam_pan_y, loaded.cam_zoom, loaded.cam_roll_deg,
+		     loaded.cam_parallax, loaded.cam_dof_rack, loaded.cam_handheld};
+	cam_target_ = cam_from_;
+	cam_anim_t_ = 1.0f;
+	cam_anim_dur_ = 0.0f;
+	preset_trans_t_ = 1.0f;
+	preset_trans_dur_ = 0.0f;
+	live_trans_fx_ = {};
 	++params_revision_;
 }
 
@@ -251,6 +276,10 @@ void AnimeFilter::video_tick(float seconds)
 		elapsed_sec_ -= 36000.0f;
 
 	std::lock_guard<std::mutex> lock(params_mutex_);
+	bool any_change = false;
+	const bool cam_anim_running = (cam_anim_t_ < 1.0f);
+
+	// 1. Lighting preset morphing
 	if (morph_progress_ < 1.0f) {
 		if (morph_duration_ <= 0.001f) {
 			morph_progress_ = 1.0f;
@@ -259,6 +288,143 @@ void AnimeFilter::video_tick(float seconds)
 			morph_progress_ = std::min(1.0f, morph_progress_ + seconds / morph_duration_);
 			current_params_ = lerp_params(morph_from_, morph_target_, morph_progress_);
 		}
+		any_change = true;
+	}
+
+	constexpr float kPiLocal = 3.14159265358979323846f;
+	TransitionFxState fx{};
+
+	// 2. Cinema 2.5D Camera Shot transition animation (independent of lighting morph so both stay silky!)
+	if (cam_anim_running) {
+		if (cam_anim_dur_ <= 0.001f) {
+			cam_anim_t_ = 1.0f;
+		} else {
+			cam_anim_t_ = std::min(1.0f, cam_anim_t_ + seconds / cam_anim_dur_);
+		}
+		const float s = eval_camera_curve(cam_anim_t_, cam_anim_style_);
+		const float vel = eval_camera_velocity(cam_anim_t_, cam_anim_style_);
+
+		auto lrp = [](float a, float b, float k) { return a + (b - a) * k; };
+		current_params_.cam_enabled = true;
+		current_params_.cam_pan_x = std::clamp(lrp(cam_from_.pan_x, cam_target_.pan_x, s), -0.50f, 0.50f);
+		current_params_.cam_pan_y = std::clamp(lrp(cam_from_.pan_y, cam_target_.pan_y, s), -0.50f, 0.50f);
+		current_params_.cam_zoom = std::clamp(lrp(cam_from_.zoom, cam_target_.zoom, s), 0.75f, 2.60f);
+		current_params_.cam_roll_deg = std::clamp(lrp(cam_from_.roll_deg, cam_target_.roll_deg, s), -20.0f, 20.0f);
+		current_params_.cam_parallax = std::clamp(lrp(cam_from_.parallax, cam_target_.parallax, s), 0.0f, 1.60f);
+		current_params_.cam_dof_rack = std::clamp(lrp(cam_from_.dof_rack, cam_target_.dof_rack, s), -8.0f, 24.0f);
+		current_params_.cam_handheld = std::clamp(lrp(cam_from_.handheld, cam_target_.handheld, s), 0.0f, 1.0f);
+
+		if (cam_anim_t_ < 0.9995f) {
+			const float env = std::sin(kPiLocal * cam_anim_t_);
+			const float env2 = env * env;
+			const float dx = cam_target_.pan_x - cam_from_.pan_x;
+			const float dy = cam_target_.pan_y - cam_from_.pan_y;
+			const float dz =
+				std::log(std::max(cam_target_.zoom, 0.5f) / std::max(cam_from_.zoom, 0.5f));
+
+			switch (static_cast<CamTransitionStyle>(std::clamp(cam_anim_style_, 0, 5))) {
+			case CamTransitionStyle::WhipPan: {
+				fx.motion_vx += dx * vel * 0.145f;
+				fx.motion_vy += dy * vel * 0.145f;
+				float zb = std::min(0.85f, std::abs(dz) * vel * 0.34f);
+				if (std::hypot(dx, dy) < 0.03f)
+					zb = std::max(zb, std::min(0.75f, 0.32f * vel * env));
+				fx.zoom_blur = std::max(fx.zoom_blur, zb);
+				fx.ca_boost = std::max(fx.ca_boost, std::min(1.25f, 0.42f * vel * env));
+				break;
+			}
+			case CamTransitionStyle::RackFocus: {
+				fx.motion_vx += dx * vel * 0.040f;
+				fx.motion_vy += dy * vel * 0.040f;
+				fx.extra_dof_px = std::max(fx.extra_dof_px, 14.0f * env2);
+				fx.zoom_blur = std::max(fx.zoom_blur, 0.14f * env2);
+				break;
+			}
+			case CamTransitionStyle::ElasticOvershoot: {
+				fx.motion_vx += dx * vel * 0.075f;
+				fx.motion_vy += dy * vel * 0.075f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.42f, std::abs(dz) * vel * 0.28f));
+				fx.ca_boost = std::max(fx.ca_boost, 0.20f * env2);
+				break;
+			}
+			case CamTransitionStyle::LightLeak: {
+				fx.motion_vx += dx * vel * 0.050f;
+				fx.motion_vy += dy * vel * 0.050f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.24f, std::abs(dz) * vel * 0.18f));
+				fx.flash = std::max(fx.flash, 1.05f * env2);
+				fx.ca_boost = std::max(fx.ca_boost, 0.28f * env2);
+				break;
+			}
+			case CamTransitionStyle::CinemaDip: {
+				fx.motion_vx += dx * vel * 0.040f;
+				fx.motion_vy += dy * vel * 0.040f;
+				fx.dip = std::max(fx.dip, 0.78f * env2);
+				fx.extra_dof_px = std::max(fx.extra_dof_px, 4.0f * env2);
+				break;
+			}
+			case CamTransitionStyle::SmoothDolly:
+			default: {
+				fx.motion_vx += dx * vel * 0.055f;
+				fx.motion_vy += dy * vel * 0.055f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.28f, std::abs(dz) * vel * 0.20f));
+				break;
+			}
+			}
+		}
+		any_change = true;
+	}
+
+	// 3. Synchronized 2.5D parallax transition pulse for lighting preset & OBS scene switches
+	if (preset_trans_t_ < 1.0f) {
+		if (preset_trans_dur_ <= 0.001f) {
+			preset_trans_t_ = 1.0f;
+		} else {
+			preset_trans_t_ = std::min(1.0f, preset_trans_t_ + seconds / preset_trans_dur_);
+		}
+		if (preset_trans_t_ < 0.9995f) {
+			const float env = std::sin(kPiLocal * preset_trans_t_);
+			const float env2 = env * env;
+			switch (static_cast<CamTransitionStyle>(std::clamp(preset_trans_style_, 0, 5))) {
+			case CamTransitionStyle::WhipPan:
+				fx.pan_breath_x += 0.022f * std::sin(2.0f * kPiLocal * preset_trans_t_) * env;
+				fx.dolly_breath += 0.042f * env2;
+				fx.motion_vx += 0.018f * env2;
+				fx.ca_boost = std::max(fx.ca_boost, 0.48f * env2);
+				break;
+			case CamTransitionStyle::RackFocus:
+				fx.extra_dof_px = std::max(fx.extra_dof_px, 12.5f * env2);
+				fx.dolly_breath += 0.028f * env2;
+				fx.zoom_blur = std::max(fx.zoom_blur, 0.14f * env2);
+				break;
+			case CamTransitionStyle::ElasticOvershoot: {
+				float spring_b = std::sin(kPiLocal * std::pow(preset_trans_t_, 0.78f)) *
+						 (1.0f - 0.25f * preset_trans_t_);
+				fx.dolly_breath += 0.052f * spring_b;
+				fx.zoom_blur = std::max(fx.zoom_blur, 0.18f * env2);
+				break;
+			}
+			case CamTransitionStyle::LightLeak:
+				fx.flash = std::max(fx.flash, 0.95f * env2);
+				fx.dolly_breath += 0.032f * env2;
+				fx.ca_boost = std::max(fx.ca_boost, 0.24f * env2);
+				break;
+			case CamTransitionStyle::CinemaDip:
+				fx.dip = std::max(fx.dip, 0.72f * env2);
+				fx.dolly_breath += 0.035f * env2;
+				fx.extra_dof_px = std::max(fx.extra_dof_px, 3.5f * env2);
+				break;
+			case CamTransitionStyle::SmoothDolly:
+			default:
+				fx.dolly_breath += 0.038f * env2;
+				fx.zoom_blur = std::max(fx.zoom_blur, 0.10f * env2);
+				break;
+			}
+		}
+		any_change = true;
+	}
+
+	if (any_change || live_trans_fx_.active()) {
+		live_trans_fx_ = fx;
 		++params_revision_;
 	}
 }
@@ -270,6 +436,9 @@ void AnimeFilter::refresh_render_caches_if_needed()
 		std::lock_guard<std::mutex> lock(params_mutex_);
 		if (render_revision_ != params_revision_) {
 			render_params_ = current_params_;
+			render_trans_fx_ = live_trans_fx_;
+			render_has_active_trans_ =
+				(cam_anim_t_ < 1.0f) || (preset_trans_t_ < 1.0f) || live_trans_fx_.active();
 			render_revision_ = params_revision_;
 			changed = true;
 		}
@@ -335,8 +504,8 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 
 	const bool want_auto_adapt = auto_adapt_pending_.load(std::memory_order_acquire);
 
-	// True zero-cost GPU/CPU bypass when reset to clean or master_strength == 0 (skip bypass during BG/FG crossfade!)
-	if (cached_is_passthrough_ && !want_auto_adapt && !graph_.is_crossfading()) {
+	// True zero-cost GPU/CPU bypass when reset to clean or master_strength == 0 (skip bypass during crossfade or camera transition!)
+	if (cached_is_passthrough_ && !want_auto_adapt && !graph_.is_crossfading() && !render_has_active_trans_) {
 		obs_source_t *parent = obs_filter_get_parent(context_);
 		bool is_scene = parent && (obs_scene_from_source(parent) != nullptr) && (target == parent);
 		last_is_scene_mode_.store(is_scene, std::memory_order_relaxed);
@@ -351,8 +520,13 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 	const FxParams &p = render_params_;
 
 	SceneBucketTextures buckets{};
-	const float global_bg_blur = p.depth_enabled ? p.bg_blur_radius : 0.0f;
-	const float global_fg_blur = p.depth_enabled ? p.fg_blur_radius : 0.0f;
+	const float global_bg_blur = std::clamp(
+		(p.depth_enabled ? p.bg_blur_radius : 0.0f) + (p.cam_enabled ? p.cam_dof_rack : 0.0f) +
+			render_trans_fx_.extra_dof_px,
+		0.0f, 36.0f);
+	const float global_fg_blur =
+		std::clamp((p.depth_enabled ? p.fg_blur_radius : 0.0f) + render_trans_fx_.extra_dof_px * 0.65f, 0.0f,
+			   36.0f);
 	bool split_ok = splitter_.capture_scene_buckets(context_, cx, cy, cached_char_set_, cached_ui_set_,
 							cached_blur_bypass_set_, cached_blur_map_,
 							cached_exposure_map_, global_bg_blur, global_fg_blur,
@@ -382,7 +556,7 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 		}
 	}
 
-	float ms = graph_.render(buckets, cx, cy, p, elapsed_sec_);
+	float ms = graph_.render(buckets, cx, cy, p, elapsed_sec_, render_trans_fx_);
 	float prev_ms = last_frame_ms_.load(std::memory_order_relaxed);
 	last_frame_ms_.store(prev_ms <= 0.001f ? ms : prev_ms * 0.85f + ms * 0.15f, std::memory_order_relaxed);
 }
@@ -519,12 +693,34 @@ bool AnimeFilter::apply_params_to_instance(void *handle, const FxParams &params,
 				f->morph_target_ = params;
 				f->morph_duration_ = params.morph_duration;
 				f->morph_progress_ = 0.0f;
+				if (f->cam_anim_t_ >= 1.0f) {
+					f->cam_from_ = {params.cam_pan_x, params.cam_pan_y, params.cam_zoom,
+							params.cam_roll_deg, params.cam_parallax, params.cam_dof_rack,
+							params.cam_handheld};
+					f->cam_target_ = f->cam_from_;
+				} else {
+					// Keep active camera shot animation target intact during simultaneous lighting morph
+					f->morph_target_.cam_enabled = true;
+					f->morph_target_.cam_pan_x = f->cam_target_.pan_x;
+					f->morph_target_.cam_pan_y = f->cam_target_.pan_y;
+					f->morph_target_.cam_zoom = f->cam_target_.zoom;
+					f->morph_target_.cam_roll_deg = f->cam_target_.roll_deg;
+					f->morph_target_.cam_parallax = f->cam_target_.parallax;
+					f->morph_target_.cam_dof_rack = f->cam_target_.dof_rack;
+					f->morph_target_.cam_handheld = f->cam_target_.handheld;
+				}
 			} else {
 				f->current_params_ = params;
 				f->morph_from_ = params;
 				f->morph_target_ = params;
 				f->morph_progress_ = 1.0f;
 				f->morph_duration_ = 0.0f;
+				f->cam_from_ = {params.cam_pan_x, params.cam_pan_y, params.cam_zoom,
+						params.cam_roll_deg, params.cam_parallax, params.cam_dof_rack,
+						params.cam_handheld};
+				f->cam_target_ = f->cam_from_;
+				f->cam_anim_t_ = 1.0f;
+				f->cam_anim_dur_ = 0.0f;
 			}
 			++f->params_revision_;
 		}
@@ -618,6 +814,105 @@ bool AnimeFilter::snapshot_layers_for_crossfade(void *handle, float duration_sec
 	return ok;
 }
 
+bool AnimeFilter::apply_camera_shot(void *handle, const CameraShot &shot, bool persist_to_obs)
+{
+	obs_source_t *ctx = nullptr;
+	FxParams persist_snapshot{};
+	{
+		std::lock_guard<std::mutex> lock(g_registry_mutex);
+		auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+		if (it == g_instances.end())
+			return false;
+
+		AnimeFilter *f = *it;
+		ctx = f->context_;
+		{
+			std::lock_guard<std::mutex> plock(f->params_mutex_);
+			f->cam_from_ = {f->current_params_.cam_pan_x, f->current_params_.cam_pan_y,
+					f->current_params_.cam_zoom, f->current_params_.cam_roll_deg,
+					f->current_params_.cam_parallax, f->current_params_.cam_dof_rack,
+					f->current_params_.cam_handheld};
+			f->cam_target_ = {std::clamp(shot.pan_x, -0.45f, 0.45f),
+					  std::clamp(shot.pan_y, -0.45f, 0.45f),
+					  std::clamp(shot.zoom, 0.85f, 2.40f),
+					  std::clamp(shot.roll_deg, -15.0f, 15.0f),
+					  std::clamp(shot.parallax, 0.0f, 1.60f),
+					  std::clamp(shot.dof_rack, -8.0f, 24.0f),
+					  std::clamp(shot.handheld, 0.0f, 1.0f)};
+			f->cam_anim_dur_ = std::clamp(f->morph_target_.cam_transition_dur, 0.15f, 3.50f);
+			f->cam_anim_style_ = std::clamp(f->morph_target_.cam_transition_style, 0, 5);
+			f->cam_anim_t_ = 0.0f;
+
+			f->morph_target_.cam_enabled = true;
+			f->morph_target_.cam_pan_x = f->cam_target_.pan_x;
+			f->morph_target_.cam_pan_y = f->cam_target_.pan_y;
+			f->morph_target_.cam_zoom = f->cam_target_.zoom;
+			f->morph_target_.cam_roll_deg = f->cam_target_.roll_deg;
+			f->morph_target_.cam_parallax = f->cam_target_.parallax;
+			f->morph_target_.cam_dof_rack = f->cam_target_.dof_rack;
+			f->morph_target_.cam_handheld = f->cam_target_.handheld;
+			f->morph_target_.active_camera_shot_id = shot.id;
+			f->current_params_.cam_enabled = true;
+			f->current_params_.active_camera_shot_id = shot.id;
+			persist_snapshot = f->morph_target_;
+			++f->params_revision_;
+		}
+	}
+
+	if (persist_to_obs && ctx) {
+		obs_data_t *s = obs_source_get_settings(ctx);
+		if (s) {
+			save_to_obs_data(persist_snapshot, s);
+			obs_data_release(s);
+		}
+	}
+	return true;
+}
+
+bool AnimeFilter::reset_camera_to_wide(void *handle, bool persist_to_obs)
+{
+	CameraShot wide{};
+	wide.id = "shot_wide";
+	wide.name = L("全景机位", "Wide Shot");
+	wide.pan_x = 0.0f;
+	wide.pan_y = 0.0f;
+	wide.zoom = 1.0f;
+	wide.roll_deg = 0.0f;
+	wide.parallax = 0.65f;
+	wide.dof_rack = 0.0f;
+	wide.handheld = 0.0f;
+	{
+		std::lock_guard<std::mutex> lock(g_registry_mutex);
+		auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+		if (it != g_instances.end()) {
+			std::lock_guard<std::mutex> plock((*it)->params_mutex_);
+			wide.parallax = (*it)->morph_target_.cam_parallax;
+		}
+	}
+	return apply_camera_shot(handle, wide, persist_to_obs);
+}
+
+bool AnimeFilter::trigger_preset_transition_pulse(void *handle, float duration_override)
+{
+	std::lock_guard<std::mutex> lock(g_registry_mutex);
+	auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+	if (it == g_instances.end())
+		return false;
+
+	AnimeFilter *f = *it;
+	std::lock_guard<std::mutex> plock(f->params_mutex_);
+	if (!f->morph_target_.cam_enabled || !f->morph_target_.cam_sync_preset_transition)
+		return false;
+	if (f->cam_anim_t_ < 0.99f)
+		return false;
+	const float dur = (duration_override > 0.05f) ? duration_override : f->morph_target_.cam_transition_dur;
+	f->preset_trans_dur_ = std::clamp(dur, 0.20f, 3.50f);
+	f->preset_trans_style_ = std::clamp(f->morph_target_.cam_transition_style, 0, 5);
+	f->preset_trans_t_ = 0.0f;
+	++f->params_revision_;
+	return true;
+}
+
 void *AnimeFilter::find_filter_on_source(obs_source_t *parent_source)
 {
 	if (!parent_source)
@@ -708,6 +1003,10 @@ void *AnimeFilter::attach_filter_to_scene(obs_source_t *scene_src, const FxParam
 	if (seed_params) {
 		init.quality_tier = seed_params->quality_tier;
 		init.morph_duration = seed_params->morph_duration;
+		init.cam_parallax = seed_params->cam_parallax;
+		init.cam_transition_style = seed_params->cam_transition_style;
+		init.cam_transition_dur = seed_params->cam_transition_dur;
+		init.cam_sync_preset_transition = seed_params->cam_sync_preset_transition;
 
 		// Auto-carry matching character & bypass source names that also exist in the target scene
 		if (obs_scene_t *scene = obs_scene_from_source(scene_src)) {

@@ -213,4 +213,71 @@ private:
 	bool hovered_ = false;
 };
 
+// =============================================================================
+// CameraFramingWidget: Interactive 16:9 Cinema Viewfinder with 2.5D Parallax Cues
+// Drag to pan framing, mouse wheel to zoom lens, double-click to smoothly return to Wide.
+// =============================================================================
+class CameraFramingWidget : public QWidget {
+	Q_OBJECT
+public:
+	explicit CameraFramingWidget(QWidget *parent = nullptr);
+	QSize sizeHint() const override { return QSize(280, 146); }
+	QSize minimumSizeHint() const override { return QSize(180, 114); }
+
+	void setCameraState(float pan_x, float pan_y, float zoom, float roll_deg, float parallax);
+
+signals:
+	void framingChanged(float pan_x, float pan_y, float zoom);
+	void framingFinished();
+	void resetRequested();
+
+protected:
+	void paintEvent(QPaintEvent *event) override;
+	void mousePressEvent(QMouseEvent *event) override;
+	void mouseMoveEvent(QMouseEvent *event) override;
+	void mouseReleaseEvent(QMouseEvent *event) override;
+	void mouseDoubleClickEvent(QMouseEvent *event) override;
+	void wheelEvent(QWheelEvent *event) override;
+
+private:
+	QRectF stageRect() const;
+
+	float pan_x_ = 0.0f;
+	float pan_y_ = 0.0f;
+	float zoom_ = 1.0f;
+	float roll_deg_ = 0.0f;
+	float parallax_ = 0.65f;
+	bool dragging_ = false;
+	QPointF drag_start_pos_;
+	float drag_start_pan_x_ = 0.0f;
+	float drag_start_pan_y_ = 0.0f;
+};
+
+// =============================================================================
+// CameraShotCardButton: Compact clickable 2.5D camera shot card with #1..#6 hotkey badge
+// =============================================================================
+class CameraShotCardButton : public QFrame {
+	Q_OBJECT
+public:
+	explicit CameraShotCardButton(const QString &id, const QString &name, const QString &meta, int hotkey_slot,
+				      QWidget *parent = nullptr);
+	QString shotId() const { return id_; }
+	void setSelected(bool selected);
+
+signals:
+	void clicked(const QString &shot_id);
+
+protected:
+	void mousePressEvent(QMouseEvent *event) override;
+	void enterEvent(QEnterEvent *event) override;
+	void leaveEvent(QEvent *event) override;
+
+private:
+	void refreshStyle();
+
+	QString id_;
+	bool selected_ = false;
+	bool hovered_ = false;
+};
+
 } // namespace ovfx

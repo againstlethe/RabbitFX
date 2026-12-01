@@ -34,9 +34,9 @@ RabbitFX ships in **two native language editions** — and **both editions inclu
 
 | Edition | Installer File | Default Language | Live Switching |
 | :--- | :--- | :--- | :--- |
-| **English Edition** | `RabbitFX-v1.3.0-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Chinese Edition (简体中文版)** | `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
-| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.3.0-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
+| **English Edition** | `RabbitFX-v1.3.1-Setup-x64-en-US.exe` | English (`en-US`) | Click **`中文`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Chinese Edition (简体中文版)** | `RabbitFX-v1.3.1-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | Click **`EN`** anytime in the installer or Dock top bar (instant, no restart) |
+| **Portable Bundle (EN / ZH)** | `RabbitFX-v1.3.1-Portable-x64.zip` | Follows OBS locale (`zh*` → 中文, others → English) | Instant **`中文 / EN`** pill in the Dock top bar |
 
 Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\language.txt` and stays in sync across OBS restarts.
 
@@ -79,8 +79,8 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 ### Option 1: Standalone One-Click Installer (Recommended)
 
 1. Download your preferred installer from [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest):
-   - **English**: `RabbitFX-v1.3.0-Setup-x64-en-US.exe`
-   - **简体中文**: `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
+   - **English**: `RabbitFX-v1.3.1-Setup-x64-en-US.exe`
+   - **简体中文**: `RabbitFX-v1.3.1-Setup-x64-zh-CN.exe`
 2. Run the installer. It automatically detects your OBS Studio installation, offers one-click **Close OBS** / **Launch OBS**, installs the plugin cleanly into `C:\ProgramData\obs-studio\plugins\rabbitfx\`, and registers a standard Windows uninstaller.
 3. Open OBS Studio:
    1. Open **Docks → RabbitFX Workbench** (`停靠窗口 → RabbitFX 摄影工作台`).
@@ -89,7 +89,7 @@ Your language preference is saved automatically in `%LOCALAPPDATA%\rabbitfx\lang
 
 ### Option 2: Manual Portable Install
 
-Extract `RabbitFX-v1.3.0-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
+Extract `RabbitFX-v1.3.1-Portable-x64.zip` into `C:\ProgramData\obs-studio\plugins\` so the directory layout matches:
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -132,8 +132,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 Outputs are generated in `dist/`:
-- `dist/RabbitFX-v1.3.0-Setup-x64-en-US.exe`
-- `dist/RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.3.1-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.3.1-Setup-x64-zh-CN.exe`
 
 ---
 

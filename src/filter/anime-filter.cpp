@@ -324,49 +324,49 @@ void AnimeFilter::video_tick(float seconds)
 
 			switch (static_cast<CamTransitionStyle>(std::clamp(cam_anim_style_, 0, 5))) {
 			case CamTransitionStyle::WhipPan: {
-				fx.motion_vx += dx * vel * 0.145f;
-				fx.motion_vy += dy * vel * 0.145f;
-				float zb = std::min(0.85f, std::abs(dz) * vel * 0.34f);
+				fx.motion_vx += dx * vel * 0.055f;
+				fx.motion_vy += dy * vel * 0.055f;
+				float zb = std::min(0.85f, std::abs(dz) * vel * 0.38f);
 				if (std::hypot(dx, dy) < 0.03f)
 					zb = std::max(zb, std::min(0.75f, 0.32f * vel * env));
 				fx.zoom_blur = std::max(fx.zoom_blur, zb);
-				fx.ca_boost = std::max(fx.ca_boost, std::min(1.25f, 0.42f * vel * env));
+				fx.ca_boost = std::max(fx.ca_boost, std::min(0.28f, 0.14f * vel * env));
 				break;
 			}
 			case CamTransitionStyle::RackFocus: {
-				fx.motion_vx += dx * vel * 0.040f;
-				fx.motion_vy += dy * vel * 0.040f;
+				fx.motion_vx += dx * vel * 0.018f;
+				fx.motion_vy += dy * vel * 0.018f;
 				fx.extra_dof_px = std::max(fx.extra_dof_px, 14.0f * env2);
 				fx.zoom_blur = std::max(fx.zoom_blur, 0.14f * env2);
 				break;
 			}
 			case CamTransitionStyle::ElasticOvershoot: {
-				fx.motion_vx += dx * vel * 0.075f;
-				fx.motion_vy += dy * vel * 0.075f;
-				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.42f, std::abs(dz) * vel * 0.28f));
-				fx.ca_boost = std::max(fx.ca_boost, 0.20f * env2);
+				fx.motion_vx += dx * vel * 0.032f;
+				fx.motion_vy += dy * vel * 0.032f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.45f, std::abs(dz) * vel * 0.28f));
+				fx.ca_boost = std::max(fx.ca_boost, 0.08f * env2);
 				break;
 			}
 			case CamTransitionStyle::LightLeak: {
-				fx.motion_vx += dx * vel * 0.050f;
-				fx.motion_vy += dy * vel * 0.050f;
-				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.24f, std::abs(dz) * vel * 0.18f));
-				fx.flash = std::max(fx.flash, 1.05f * env2);
-				fx.ca_boost = std::max(fx.ca_boost, 0.28f * env2);
+				fx.motion_vx += dx * vel * 0.022f;
+				fx.motion_vy += dy * vel * 0.022f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.26f, std::abs(dz) * vel * 0.18f));
+				fx.flash = std::max(fx.flash, 0.92f * env2);
+				fx.ca_boost = std::max(fx.ca_boost, 0.10f * env2);
 				break;
 			}
 			case CamTransitionStyle::CinemaDip: {
-				fx.motion_vx += dx * vel * 0.040f;
-				fx.motion_vy += dy * vel * 0.040f;
-				fx.dip = std::max(fx.dip, 0.78f * env2);
+				fx.motion_vx += dx * vel * 0.018f;
+				fx.motion_vy += dy * vel * 0.018f;
+				fx.dip = std::max(fx.dip, 0.72f * env2);
 				fx.extra_dof_px = std::max(fx.extra_dof_px, 4.0f * env2);
 				break;
 			}
 			case CamTransitionStyle::SmoothDolly:
 			default: {
-				fx.motion_vx += dx * vel * 0.055f;
-				fx.motion_vy += dy * vel * 0.055f;
-				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.28f, std::abs(dz) * vel * 0.20f));
+				fx.motion_vx += dx * vel * 0.024f;
+				fx.motion_vy += dy * vel * 0.024f;
+				fx.zoom_blur = std::max(fx.zoom_blur, std::min(0.32f, std::abs(dz) * vel * 0.22f));
 				break;
 			}
 			}
@@ -386,10 +386,10 @@ void AnimeFilter::video_tick(float seconds)
 			const float env2 = env * env;
 			switch (static_cast<CamTransitionStyle>(std::clamp(preset_trans_style_, 0, 5))) {
 			case CamTransitionStyle::WhipPan:
-				fx.pan_breath_x += 0.022f * std::sin(2.0f * kPiLocal * preset_trans_t_) * env;
-				fx.dolly_breath += 0.042f * env2;
-				fx.motion_vx += 0.018f * env2;
-				fx.ca_boost = std::max(fx.ca_boost, 0.48f * env2);
+				fx.pan_breath_x += 0.020f * std::sin(2.0f * kPiLocal * preset_trans_t_) * env;
+				fx.dolly_breath += 0.040f * env2;
+				fx.motion_vx += 0.009f * env2;
+				fx.ca_boost = std::max(fx.ca_boost, 0.18f * env2);
 				break;
 			case CamTransitionStyle::RackFocus:
 				fx.extra_dof_px = std::max(fx.extra_dof_px, 12.5f * env2);
@@ -399,24 +399,24 @@ void AnimeFilter::video_tick(float seconds)
 			case CamTransitionStyle::ElasticOvershoot: {
 				float spring_b = std::sin(kPiLocal * std::pow(preset_trans_t_, 0.78f)) *
 						 (1.0f - 0.25f * preset_trans_t_);
-				fx.dolly_breath += 0.052f * spring_b;
+				fx.dolly_breath += 0.048f * spring_b;
 				fx.zoom_blur = std::max(fx.zoom_blur, 0.18f * env2);
 				break;
 			}
 			case CamTransitionStyle::LightLeak:
-				fx.flash = std::max(fx.flash, 0.95f * env2);
-				fx.dolly_breath += 0.032f * env2;
-				fx.ca_boost = std::max(fx.ca_boost, 0.24f * env2);
+				fx.flash = std::max(fx.flash, 0.85f * env2);
+				fx.dolly_breath += 0.030f * env2;
+				fx.ca_boost = std::max(fx.ca_boost, 0.09f * env2);
 				break;
 			case CamTransitionStyle::CinemaDip:
-				fx.dip = std::max(fx.dip, 0.72f * env2);
-				fx.dolly_breath += 0.035f * env2;
+				fx.dip = std::max(fx.dip, 0.68f * env2);
+				fx.dolly_breath += 0.032f * env2;
 				fx.extra_dof_px = std::max(fx.extra_dof_px, 3.5f * env2);
 				break;
 			case CamTransitionStyle::SmoothDolly:
 			default:
-				fx.dolly_breath += 0.038f * env2;
-				fx.zoom_blur = std::max(fx.zoom_blur, 0.10f * env2);
+				fx.dolly_breath += 0.035f * env2;
+				fx.zoom_blur = std::max(fx.zoom_blur, 0.12f * env2);
 				break;
 			}
 		}

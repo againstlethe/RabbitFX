@@ -193,24 +193,74 @@ float sample_char_alpha(float2 uv)
 	return a * m;
 }
 
-float4 sample_scene_with_motion(float2 uv)
+// Interleaved Gradient Noise (Jimenez 2014) for buttery sub-pixel dithered cinema motion blur
+float ign_noise(float2 px)
 {
-	float2 blur_v = trans_motion_vec + (uv - 0.5) * trans_zoom_blur;
+	return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))));
+}
+
+// Unified 19-tap IGN-jittered cinema motion blur + consistent RGB chromatic aberration
+// Ensures R, G, B ALWAYS receive identical motion blur (zero green/magenta lineart separation!)
+// and zero discrete ghosting on razor-sharp 1px anime lineart.
+// Zero extra cost when stationary (early-outs to fast 1-tap path).
+float4 sample_scene_motion_and_ca(float2 uv, float eff_ca, float extra_x_split)
+{
+	// Optical radial zoom blur with smooth center clarity guard so the VTuber's face stays clean
+	float2 delta = uv - 0.5;
+	float r_asp = length(delta * float2(aspect_ratio, 1.0));
+	float zoom_radial_mask = smoothstep(0.08, 0.65, r_asp);
+	float2 blur_v = trans_motion_vec + delta * (trans_zoom_blur * 0.068 * zoom_radial_mask);
+
+	// Compute consistent edge-protected CA shift
+	float2 off_rb = float2(extra_x_split, 0.0);
+	if (eff_ca > 0.001) {
+		float guard = (trans_ca_boost > 0.001) ? max(ca_center_guard, 0.52) : ca_center_guard;
+		float edge_r = max(0.0, r_asp - guard * 0.55);
+		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * eff_ca * 0.024;
+		if (ca_shift > 1e-6) {
+			float2 dir = delta / max(length(delta), 1e-4);
+			off_rb += dir * ca_shift;
+		}
+	}
+	bool has_ca = (dot(off_rb, off_rb) > 1e-11);
+
 	float len2 = dot(blur_v, blur_v);
-	if (len2 <= 1e-8) {
-		return image.Sample(linearClamp, clamp(uv, 0.0, 1.0));
+	if (len2 <= 1e-9) {
+		float4 s = image.Sample(linearClamp, clamp(uv, 0.0, 1.0));
+		if (has_ca) {
+			s.r = image.Sample(linearClamp, clamp(uv + off_rb, 0.0, 1.0)).r;
+			s.b = image.Sample(linearClamp, clamp(uv - off_rb, 0.0, 1.0)).b;
+		}
+		return s;
 	}
-	// Cap max blur displacement so fast whip pans stay creamy rather than streaky
+
+	// Keep max half-displacement within crisp cinema shutter range (<= 0.026 UV => ~2.7px per tap @1080p)
 	float len = sqrt(len2);
-	if (len > 0.065) {
-		blur_v *= (0.065 / len);
+	if (len > 0.026) {
+		blur_v *= (0.026 / len);
 	}
-	float4 s0 = image.Sample(linearClamp, clamp(uv - blur_v, 0.0, 1.0)) * 0.14;
-	float4 s1 = image.Sample(linearClamp, clamp(uv - blur_v * 0.5, 0.0, 1.0)) * 0.22;
-	float4 s2 = image.Sample(linearClamp, clamp(uv, 0.0, 1.0)) * 0.28;
-	float4 s3 = image.Sample(linearClamp, clamp(uv + blur_v * 0.5, 0.0, 1.0)) * 0.22;
-	float4 s4 = image.Sample(linearClamp, clamp(uv + blur_v, 0.0, 1.0)) * 0.14;
-	return s0 + s1 + s2 + s3 + s4;
+
+	float2 px_coord = uv / max(texel_size, float2(1e-6, 1e-6));
+	float jitter = (ign_noise(px_coord + frac(time_sec * 17.3) * 31.7) - 0.5) * (2.0 / 19.0);
+
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	float w_sum = 0.0;
+
+	[unroll]
+	for (int i = -9; i <= 9; ++i) {
+		float t = clamp((float(i) / 9.0) + jitter, -1.0, 1.0);
+		// Smooth cosine-Gaussian shutter window: silky feathering at both streak ends
+		float w = exp(-t * t * 1.85);
+		float2 tap_uv = uv + blur_v * t;
+		float4 tap = image.Sample(linearClamp, clamp(tap_uv, 0.0, 1.0));
+		if (has_ca) {
+			tap.r = image.Sample(linearClamp, clamp(tap_uv + off_rb, 0.0, 1.0)).r;
+			tap.b = image.Sample(linearClamp, clamp(tap_uv - off_rb, 0.0, 1.0)).b;
+		}
+		acc += tap * w;
+		w_sum += w;
+	}
+	return acc / max(w_sum, 1e-4);
 }
 
 float3 blend_soft_light(float3 base, float3 blend)
@@ -701,23 +751,10 @@ float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, floa
 float4 PSFinalUberGrade(VertData v_in) : TARGET
 {
 	float2 uv = v_in.uv;
-	float4 base_s = sample_scene_with_motion(uv);
+	float eff_ca = ca_strength + trans_ca_boost;
+	float4 base_s = sample_scene_motion_and_ca(uv, eff_ca, 0.0);
 	float3 col = max(base_s.rgb, 0.0);
 	float alpha_out = saturate(base_s.a);
-
-	float eff_ca = ca_strength + trans_ca_boost;
-	if (eff_ca > 0.001) {
-		float2 delta = uv - 0.5;
-		float r = length(delta * float2(aspect_ratio, 1.0));
-		float edge_r = max(0.0, r - ca_center_guard * 0.55);
-		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * eff_ca * 0.032;
-		if (ca_shift > 1e-6) {
-			float2 dir = delta / max(length(delta), 1e-4);
-			float2 off_rb = dir * ca_shift;
-			col.r = max(image.Sample(linearClamp, clamp(uv + off_rb, 0.0, 1.0)).r, 0.0);
-			col.b = max(image.Sample(linearClamp, clamp(uv - off_rb, 0.0, 1.0)).b, 0.0);
-		}
-	}
 
 	col = apply_glow_and_atmosphere(col, uv);
 	return finish_grade_and_output(col, alpha_out, uv, uv, uv, 1.0, 1.0, 0.0, 0.0);
@@ -817,24 +854,11 @@ float4 PSLensAndGrade(VertData v_in) : TARGET
 	}
 
 	float2 uv_clamped = clamp(uv, 0.0, 1.0);
-	float4 base_s = sample_scene_with_motion(uv_clamped);
-	float3 col = max(base_s.rgb, 0.0);
-	float alpha_out = saturate(base_s.a);
-
 	float extra_ca = (fx_enabled > 0.5) ? (abs(fx_fisheye) * 0.35 + fx_signal_wave * 0.18) : 0.0;
 	float eff_ca = ca_strength + extra_ca + trans_ca_boost;
-	if (eff_ca > 0.001 || glitch_split > 0.0005) {
-		float2 delta = uv_clamped - 0.5;
-		float r = length(delta * float2(aspect_ratio, 1.0));
-		float edge_r = max(0.0, r - ca_center_guard * 0.55);
-		float ca_shift = edge_r * (0.35 + 0.65 * edge_r) * eff_ca * 0.032;
-		float2 dir = delta / max(length(delta), 1e-4);
-		float2 off_rb = dir * ca_shift + float2(glitch_split, 0.0);
-		if (length(off_rb) > 1e-6) {
-			col.r = max(image.Sample(linearClamp, clamp(uv_clamped + off_rb, 0.0, 1.0)).r, 0.0);
-			col.b = max(image.Sample(linearClamp, clamp(uv_clamped - off_rb, 0.0, 1.0)).b, 0.0);
-		}
-	}
+	float4 base_s = sample_scene_motion_and_ca(uv_clamped, eff_ca, glitch_split);
+	float3 col = max(base_s.rgb, 0.0);
+	float alpha_out = saturate(base_s.a);
 
 	return finish_grade_and_output(col, alpha_out, uv_orig, uv, uv_clamped, bezel_mask, oob_fade, glitch_flash, signal_snow);
 }

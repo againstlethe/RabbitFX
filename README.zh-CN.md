@@ -34,9 +34,9 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 | 版本 | 安装包文件名 | 默认界面语言 | 实时热切换 |
 | :--- | :--- | :--- | :--- |
-| **简体中文版** | `RabbitFX-v1.3.0-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
-| **English Edition（英文版）** | `RabbitFX-v1.3.0-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
-| **免安装便携包 (中英双语)** | `RabbitFX-v1.3.0-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
+| **简体中文版** | `RabbitFX-v1.3.1-Setup-x64-zh-CN.exe` | 简体中文 (`zh-CN`) | 安装器及 OBS 工作台右上角随时点 **`EN`** 秒切英文（免重启） |
+| **English Edition（英文版）** | `RabbitFX-v1.3.1-Setup-x64-en-US.exe` | English (`en-US`) | 安装器及 OBS 工作台右上角随时点 **`中文`** 秒切中文（免重启） |
+| **免安装便携包 (中英双语)** | `RabbitFX-v1.3.1-Portable-x64.zip` | 自动跟随 OBS 系统语言（中文→中文，其他→英文） | OBS 工作台右上角 **`中文 / EN`** 一键热切换 |
 
 您的语言偏好会自动持久化保存至 `%LOCALAPPDATA%\rabbitfx\language.txt`，下次打开 OBS 自动沿用。
 
@@ -79,8 +79,8 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 ### 方式一：独立一键安装程序（推荐）
 
 1. 前往 [GitHub Releases](https://github.com/againstlethe/RabbitFX/releases/latest) 下载对应语言版本：
-   - **简体中文版**：`RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
-   - **English Edition（英文版）**：`RabbitFX-v1.3.0-Setup-x64-en-US.exe`
+   - **简体中文版**：`RabbitFX-v1.3.1-Setup-x64-zh-CN.exe`
+   - **English Edition（英文版）**：`RabbitFX-v1.3.1-Setup-x64-en-US.exe`
 2. 双击运行安装器：自动检测 OBS Studio 路径、支持一键 **关闭 OBS** / **启动 OBS**，静默安装至 `C:\ProgramData\obs-studio\plugins\rabbitfx\`，并注册标准 Windows 卸载项。
 3. 启动 OBS Studio：
    1. 顶部菜单打开 **停靠窗口 → RabbitFX 摄影工作台**（英文界面为 **Docks → RabbitFX Workbench**）。
@@ -89,7 +89,7 @@ RabbitFX 提供**中文版**与**英文版**两套独立安装包，并且**两�
 
 ### 方式二：免安装便携包手动部署
 
-下载 `RabbitFX-v1.3.0-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
+下载 `RabbitFX-v1.3.1-Portable-x64.zip` 解压至 `C:\ProgramData\obs-studio\plugins\`，确保目录结构如下：
 
 ```text
 C:\ProgramData\obs-studio\plugins\rabbitfx\
@@ -132,8 +132,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 
 ```
 
 安装包将生成于 `dist/` 目录：
-- `dist/RabbitFX-v1.3.0-Setup-x64-zh-CN.exe`
-- `dist/RabbitFX-v1.3.0-Setup-x64-en-US.exe`
+- `dist/RabbitFX-v1.3.1-Setup-x64-zh-CN.exe`
+- `dist/RabbitFX-v1.3.1-Setup-x64-en-US.exe`
 
 ---
 

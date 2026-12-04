@@ -76,13 +76,26 @@ enum class CamTransitionStyle : int {
 	CinemaDip = 5,        // 柔和暗幕 (Dark-velvet exposure dip + 2.5D parallax dolly)
 };
 
+enum class CamMotionMode : int {
+	Static = 0,         // 静止（无持续运镜）
+	PanHorizontal = 1,  // 水平往返平移（丝滑 2.5D 横移）
+	PanVertical = 2,    // 垂直往返升降（摇臂升降）
+	ZoomBreathe = 3,    // 呼吸推拉（缓慢推近/拉远）
+	OrbitDrift = 4,     // 环绕漂移（圆形 2.5D 轨道运镜）
+	PendulumRoll = 5,   // 摇摆旋转（轻柔荷兰角摆动）
+	ContinuousSpin = 6, // 持续旋转（360° 匀速自转）
+	CinemaPush = 7,     // 电影推轨（单程缓慢推进）
+};
+
 struct FxParams {
 	// --- Global & Layer Binding ---
 	std::string character_sources;
 	std::string ui_bypass_sources;    // 免特效图层（跳过光影、调色、聚光灯、鱼眼/CRT/故障等特效）
 	std::string blur_bypass_sources;      // 免模糊图层（跳过全局背景/前景虚化及单层模糊，100%保持清晰）
+	std::string mosaic_sources;           // 马赛克指定图层（当马赛克范围选「仅指定图层」时生效）
 	std::string layer_blur_overrides;     // Per-layer lens bokeh blur: "SourceName=12.5\n..."
 	std::string layer_exposure_overrides; // Per-layer brightness (EV): "SourceName=-0.65\n..."
+	std::string layer_mosaic_overrides;   // Per-layer independent mosaic block size (px): "SourceName=18\n..."
 	float master_strength = 1.0f;
 	int quality_tier = static_cast<int>(QualityTier::Standard);
 	bool ab_compare_enabled = false;
@@ -189,6 +202,7 @@ struct FxParams {
 	Color3 vignette_color = {0.04f, 0.04f, 0.09f};
 	float grain_strength = 0.030f;
 	float grain_size = 1.0f;
+	float sharpen_strength = 0.0f; // 0.0 .. 1.50: AMD FidelityFX CAS 对比度自适应无白边锐化
 
 	// --- Module 6: Cinema Color Engineering & 3D LUT ---
 	bool color_enabled = true;
@@ -215,6 +229,8 @@ struct FxParams {
 	float fx_glitch = 0.0f;        // 0.0 .. 1.0 (赛博朋克撕裂与 RGB 错位)
 	float fx_signal_wave = 0.0f;   // 0.0 .. 1.0 (信号波动扭曲与电视雪花带)
 	float fx_flicker = 0.0f;       // 0.0 .. 1.0 (显像管闪烁与扫描光带)
+	float fx_mosaic = 0.0f;        // 0.0 .. 64.0 px (正方形像素马赛克块大小)
+	int fx_mosaic_target = 0;      // 0=全画面, 1=仅角色打码, 2=仅背景像素化, 3=仅指定图层
 
 	// --- Module 8: Concert & Live Stage Lighting Rig (舞台打光 / 摇头光束 / 主角追光 / 地灯) ---
 	bool stage_enabled = false;
@@ -249,10 +265,19 @@ struct FxParams {
 	float cam_parallax = 0.65f;              // 0.00 .. 1.60: 2.5D 背景/人物/前景视差深度
 	float cam_dof_rack = 0.0f;               // -8.0 .. +24.0: 机位联动背景虚化增量 (px)
 	float cam_handheld = 0.0f;               // 0.00 .. 1.00: 电影手持呼吸微晃
+	int cam_motion_mode = 0;                 // 0..7 (CamMotionMode: 每机位独立持续移动/旋转)
+	float cam_motion_speed = 0.45f;          // -2.00 .. +2.00: 持续运镜速度（负值反向）
+	float cam_motion_amp = 0.35f;            // 0.00 .. 1.50: 持续运镜幅度/角度范围
 	int cam_transition_style = 0;            // 0..5 (CamTransitionStyle)
 	float cam_transition_dur = 0.95f;        // 0.15 .. 3.50: 运镜与转场时长 (秒)
 	bool cam_sync_preset_transition = true;  // 切换滤镜预设/场景时同步播放丝滑 2.5D 视差转场脉冲
 	std::string active_camera_shot_id;       // 当前激活的镜头机位 ID
+	bool cam_beat_enabled = false;           // 开启音频节拍自动切换镜头
+	std::string cam_beat_audio_source = "__TRACK_0__"; // 监听音频通道（__TRACK_0__..__TRACK_5__ 或 OBS 音频源名）
+	int cam_beat_group_size = 4;             // 1..16: 每节拍组拍数（默认 4 拍 = 4/4 标准小节）
+	int cam_beat_switch_groups = 2;          // 1..16: 每多少个节拍组切换一次镜头
+	float cam_beat_sensitivity = 0.55f;      // 0.00..1.00: 节拍检测灵敏度
+	int cam_beat_order = 0;                  // 0=顺序循环, 1=智能随机, 2=往返巡航
 };
 
 void set_obs_defaults(obs_data_t *settings);
@@ -270,5 +295,7 @@ std::unordered_map<std::string, float> parse_layer_blur_map(const std::string &r
 std::string serialize_layer_blur_map(const std::unordered_map<std::string, float> &map);
 std::unordered_map<std::string, float> parse_layer_exposure_map(const std::string &raw);
 std::string serialize_layer_exposure_map(const std::unordered_map<std::string, float> &map);
+std::unordered_map<std::string, float> parse_layer_mosaic_map(const std::string &raw);
+std::string serialize_layer_mosaic_map(const std::unordered_map<std::string, float> &map);
 
 } // namespace ovfx

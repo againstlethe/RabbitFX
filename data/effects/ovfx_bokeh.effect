@@ -17,6 +17,7 @@ uniform float2 cam_t;
 uniform float  cam_zero_oob;
 uniform float  input_is_srgb;
 uniform float  layer_exposure_ev;
+uniform float  layer_mosaic_px;
 
 sampler_state linearClamp {
 	Filter   = Linear;
@@ -107,6 +108,29 @@ float3 apply_layer_exposure(float3 straight_lin)
 		return (c * k) / (1.0 + 0.45 * (k - 1.0) * c);
 	}
 	return c * k;
+}
+
+float2 quantize_layer_mosaic(float2 uv)
+{
+	if (layer_mosaic_px <= 0.5) {
+		return uv;
+	}
+	float2 cell = max(layer_mosaic_px * texel_size, texel_size);
+	return clamp((floor(uv / cell) + 0.5) * cell, float2(0.0, 0.0), float2(1.0, 1.0));
+}
+
+float4 sample_src_premul(float2 uv)
+{
+	float4 s = image.Sample(linearClamp, clamp(uv, 0.0, 1.0));
+	float a = saturate(s.a);
+	if (a <= 1e-5) {
+		float peak = max(max(s.r, s.g), s.b);
+		if (peak > 1e-4) {
+			return float4(saturate(s.rgb), 1.0);
+		}
+		return float4(0.0, 0.0, 0.0, 0.0);
+	}
+	return float4(saturate(s.rgb), a);
 }
 
 // =============================================================================
@@ -295,8 +319,9 @@ float4 PSIrisLayerPre(VertData v_in) : TARGET
 
 float4 PSBokehLayer16(VertData v_in) : TARGET
 {
+	float2 base_uv = quantize_layer_mosaic(v_in.uv);
 	if (blur_radius <= 0.05) {
-		return image.Sample(linearClamp, v_in.uv);
+		return image.Sample(linearClamp, base_uv);
 	}
 
 	const float3 kIris19[19] = {
@@ -330,7 +355,7 @@ float4 PSBokehLayer16(VertData v_in) : TARGET
 
 	[unroll]
 	for (int i = 0; i < 19; ++i) {
-		float4 s = sample_input_linear(v_in.uv + kIris19[i].xy * scale);
+		float4 s = sample_input_linear(base_uv + kIris19[i].xy * scale);
 		float lum = luma_lin(s.rgb);
 		float aperture_w = kIris19[i].z;
 		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
@@ -352,8 +377,9 @@ float4 PSBokehLayer16(VertData v_in) : TARGET
 
 float4 PSBokehLayer32(VertData v_in) : TARGET
 {
+	float2 base_uv = quantize_layer_mosaic(v_in.uv);
 	if (blur_radius <= 0.05) {
-		return image.Sample(linearClamp, v_in.uv);
+		return image.Sample(linearClamp, base_uv);
 	}
 
 	const float3 kIris37[37] = {
@@ -405,7 +431,7 @@ float4 PSBokehLayer32(VertData v_in) : TARGET
 
 	[unroll]
 	for (int i = 0; i < 37; ++i) {
-		float4 s = sample_input_linear(v_in.uv + kIris37[i].xy * scale);
+		float4 s = sample_input_linear(base_uv + kIris37[i].xy * scale);
 		float lum = luma_lin(s.rgb);
 		float aperture_w = kIris37[i].z;
 		float hw = aperture_w * (1.0 + boost_k * smoothstep(0.36, 1.05, lum));
@@ -425,17 +451,27 @@ float4 PSBokehLayer32(VertData v_in) : TARGET
 	return float4(straight_srgb * a, a);
 }
 
-// Fast 1-tap per-layer brightness pass (used when a layer adjusts exposure without blur)
+// Fast per-layer brightness + anti-flicker square mosaic pass (used when a layer adjusts exposure and/or mosaic without blur)
 float4 PSLayerExposure(VertData v_in) : TARGET
 {
-	float4 s = image.Sample(linearClamp, v_in.uv);
+	float4 s;
+	if (layer_mosaic_px > 0.5) {
+		float2 cell = max(layer_mosaic_px * texel_size, texel_size);
+		float2 center = (floor(v_in.uv / cell) + 0.5) * cell;
+		float2 q = cell * 0.25;
+		s = 0.25 * (sample_src_premul(center + float2(-q.x, -q.y)) +
+		            sample_src_premul(center + float2( q.x, -q.y)) +
+		            sample_src_premul(center + float2(-q.x,  q.y)) +
+		            sample_src_premul(center + float2( q.x,  q.y)));
+	} else {
+		s = sample_src_premul(v_in.uv);
+	}
+
+	if (abs(layer_exposure_ev) <= 1e-4) {
+		return s;
+	}
 	float a = saturate(s.a);
 	if (a <= 1e-5) {
-		float peak = max(max(s.r, s.g), s.b);
-		if (peak > 1e-4) {
-			float3 lin = apply_layer_exposure(srgb_to_lin_fast(saturate(s.rgb)));
-			return float4(saturate(lin_to_srgb(lin)), 1.0);
-		}
 		return float4(0.0, 0.0, 0.0, 0.0);
 	}
 	float3 straight_lin = apply_layer_exposure(srgb_to_lin_fast(saturate(s.rgb / a)));

@@ -12,6 +12,7 @@
 
 #include "../filter/fx-params.hpp"
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -68,6 +69,9 @@ struct CameraShot {
 	float parallax = 0.65f;
 	float dof_rack = 0.0f;
 	float handheld = 0.0f;
+	int motion_mode = 0;        // CamMotionMode (0=Static, 1=PanH, 2=PanV, 3=ZoomBreathe, 4=Orbit, 5=PendulumRoll, 6=Spin, 7=PushIn)
+	float motion_speed = 0.45f; // -2.0 .. +2.0 (negative reverses direction)
+	float motion_amp = 0.35f;   // 0.0 .. 1.5
 	std::string linked_preset_id; // Optional: trigger a lighting preset alongside this camera shot
 };
 
@@ -108,6 +112,7 @@ public:
 	static std::vector<CameraShot> default_camera_shots();
 	static std::string localized_shot_name(const CameraShot &shot);
 	const std::vector<CameraShot> &camera_shots() const;
+	std::vector<CameraShot> camera_shots_copy() const;
 	const CameraShot *find_camera_shot_by_id(const std::string &id) const;
 	const CameraShot *camera_shot_at(size_t index) const;
 	void save_camera_shots(const std::vector<CameraShot> &shots);
@@ -127,6 +132,7 @@ private:
 	mutable bool scene_bindings_loaded_ = false;
 	mutable bool auto_follow_scene_ = true;
 	mutable std::unordered_map<std::string, std::unordered_map<std::string, std::string>> scene_bindings_;
+	mutable std::mutex camera_shots_mutex_;
 	mutable bool camera_shots_loaded_ = false;
 	mutable std::vector<CameraShot> camera_shots_;
 };

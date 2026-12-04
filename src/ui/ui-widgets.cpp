@@ -1099,4 +1099,143 @@ void CameraShotCardButton::refreshStyle()
 	}
 }
 
+// =============================================================================
+// BeatMonitorWidget: Live Audio Level Meter + Glowing Beat Group LEDs + BPM HUD
+// =============================================================================
+
+BeatMonitorWidget::BeatMonitorWidget(QWidget *parent) : QWidget(parent)
+{
+	setFixedHeight(46);
+	setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+}
+
+void BeatMonitorWidget::setTelemetry(const BeatTelemetry &tel)
+{
+	const bool changed =
+		(tel.enabled != tel_.enabled) || (tel.bound != tel_.bound) || (tel.signal_active != tel_.signal_active) ||
+		(tel.beat_in_group != tel_.beat_in_group) || (tel.group_in_cycle != tel_.group_in_cycle) ||
+		(tel.group_size != tel_.group_size) || (tel.switch_groups != tel_.switch_groups) ||
+		(std::abs(tel.level_01 - tel_.level_01) > 0.008f) ||
+		(std::abs(tel.beat_flash - tel_.beat_flash) > 0.015f) ||
+		(std::abs(tel.switch_flash - tel_.switch_flash) > 0.015f) || (std::abs(tel.bpm - tel_.bpm) > 0.4f);
+	tel_ = tel;
+	if (changed)
+		update();
+}
+
+void BeatMonitorWidget::paintEvent(QPaintEvent *)
+{
+	QPainter p(this);
+	p.setRenderHint(QPainter::Antialiasing, true);
+
+	const QRectF r = rect().adjusted(0.5, 0.5, -0.5, -0.5);
+	const float sw = std::clamp(tel_.switch_flash, 0.0f, 1.0f);
+	const float bf = std::clamp(tel_.beat_flash, 0.0f, 1.0f);
+
+	// Obsidian studio panel with live beat-cut rim flash
+	QColor border = QColor("#252D40");
+	if (tel_.enabled && sw > 0.04f) {
+		border = QColor(static_cast<int>(37 + (244 - 37) * sw), static_cast<int>(45 + (114 - 45) * sw),
+				static_cast<int>(64 + (182 - 64) * sw));
+	} else if (tel_.enabled && bf > 0.05f) {
+		border = QColor(static_cast<int>(37 + (56 - 37) * bf), static_cast<int>(45 + (189 - 45) * bf),
+				static_cast<int>(64 + (248 - 64) * bf));
+	}
+	p.setPen(QPen(border, sw > 0.1f ? 1.5 : 1.0));
+	p.setBrush(QColor("#0E121C"));
+	p.drawRoundedRect(r, 7, 7);
+
+	QFont f = font();
+	f.setPixelSize(10);
+	f.setBold(true);
+	p.setFont(f);
+
+	const float top_y = 14.5f;
+	const float pad_x = 9.0f;
+
+	// Left: Beat LEDs (up to 8 dots cleanly; compact pill if >8 beats/group)
+	const int gs = std::clamp(tel_.group_size, 1, 16);
+	float dots_end_x = pad_x;
+	if (gs <= 8) {
+		const float dot_r = (gs <= 4) ? 4.3f : 3.3f;
+		const float step = (gs <= 4) ? 13.5f : 10.5f;
+		for (int i = 0; i < gs; ++i) {
+			const float cx = pad_x + dot_r + i * step;
+			const int beat_num = i + 1;
+			const bool is_cur = tel_.enabled && (tel_.beat_in_group == beat_num);
+			const bool is_past = tel_.enabled && (tel_.beat_in_group > beat_num);
+			const bool is_downbeat = (i == 0);
+
+			if (is_cur && bf > 0.05f) {
+				QColor glow = is_downbeat ? QColor(244, 114, 182, static_cast<int>(135 * bf))
+							  : QColor(56, 189, 248, static_cast<int>(135 * bf));
+				p.setPen(Qt::NoPen);
+				p.setBrush(glow);
+				p.drawEllipse(QPointF(cx, top_y), dot_r + 3.2f * bf, dot_r + 3.2f * bf);
+			}
+
+			QColor fill = QColor("#1D2436");
+			if (is_cur) {
+				fill = is_downbeat ? QColor("#F472B6") : QColor("#38BDF8");
+			} else if (is_past) {
+				fill = is_downbeat ? QColor(244, 114, 182, 110) : QColor(56, 189, 248, 105);
+			}
+			p.setPen(QPen(QColor("#2E3A54"), 0.8));
+			p.setBrush(fill);
+			p.drawEllipse(QPointF(cx, top_y), dot_r, dot_r);
+			dots_end_x = cx + dot_r + 6.0f;
+		}
+	} else {
+		QString beat_txt = QString("%1/%2").arg(tel_.beat_in_group).arg(gs);
+		p.setPen(tel_.enabled ? QColor("#7DD3FC") : QColor("#64748B"));
+		QRectF br(pad_x, 5, 42, 19);
+		p.drawText(br, Qt::AlignLeft | Qt::AlignVCenter, beat_txt);
+		dots_end_x = pad_x + 44.0f;
+	}
+
+	// Right: Group progress + Live BPM / Status HUD
+	QString status_text;
+	QColor status_col("#7C8AA5");
+	if (!tel_.enabled) {
+		status_text = LQ("已关闭 · 打开上方开关监听节拍", "Off · Enable above");
+		status_col = QColor("#64748B");
+	} else if (!tel_.bound) {
+		status_text = LQ("等待所选音频通道就绪...", "Waiting for audio source...");
+		status_col = QColor("#FBBF24");
+	} else {
+		QString grp = LQ("组 %1/%2", "Bar %1/%2").arg(tel_.group_in_cycle).arg(std::max(1, tel_.switch_groups));
+		if (tel_.bpm >= 50.0f) {
+			status_text = QString("%1  ·  %2 BPM").arg(grp).arg(std::lround(tel_.bpm));
+			status_col = (sw > 0.15f) ? QColor("#F9A8D4") : QColor("#6EE7B7");
+		} else if (tel_.signal_active) {
+			status_text = grp + LQ("  ·  识拍中...", "  ·  Locking...");
+			status_col = QColor("#7DD3FC");
+		} else {
+			status_text = LQ("等待音乐播放...", "Waiting for music...");
+			status_col = QColor("#8B95AB");
+		}
+	}
+
+	p.setPen(status_col);
+	QRectF txt_rect(dots_end_x, 4, std::max(20.0, r.right() - pad_x - dots_end_x), 20);
+	p.drawText(txt_rect, Qt::AlignRight | Qt::AlignVCenter, status_text);
+
+	// Bottom: Real-time Perceptual Audio Level Bar
+	const QRectF bar_bg(pad_x, 29.0, std::max(10.0, r.width() - pad_x * 2.0), 8.0);
+	p.setPen(Qt::NoPen);
+	p.setBrush(QColor("#181E2C"));
+	p.drawRoundedRect(bar_bg, 4, 4);
+
+	const float lvl = tel_.enabled ? std::clamp(tel_.level_01, 0.0f, 1.0f) : 0.0f;
+	if (lvl > 0.005f) {
+		QRectF bar_fill(bar_bg.left(), bar_bg.top(), std::max(4.0, bar_bg.width() * lvl), bar_bg.height());
+		QLinearGradient grad(bar_bg.left(), 0, bar_bg.right(), 0);
+		grad.setColorAt(0.0, QColor("#10B981"));
+		grad.setColorAt(0.55, QColor("#38BDF8"));
+		grad.setColorAt(1.0, QColor("#F472B6"));
+		p.setBrush(grad);
+		p.drawRoundedRect(bar_fill, 4, 4);
+	}
+}
+
 } // namespace ovfx

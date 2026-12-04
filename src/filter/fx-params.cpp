@@ -78,12 +78,14 @@ Color3 lerp_color_active(const Color3 &ca, bool on_a, const Color3 &cb, bool on_
 	return lerp_color_linear(ca, cb, s);
 }
 
-std::string lerp_override_map_str(const std::string &raw_a, const std::string &raw_b, float s, bool is_exposure)
+std::string lerp_override_map_str(const std::string &raw_a, const std::string &raw_b, float s, int kind)
 {
 	if (raw_a == raw_b)
 		return raw_b;
-	auto ma = is_exposure ? parse_layer_exposure_map(raw_a) : parse_layer_blur_map(raw_a);
-	auto mb = is_exposure ? parse_layer_exposure_map(raw_b) : parse_layer_blur_map(raw_b);
+	auto ma = (kind == 1) ? parse_layer_exposure_map(raw_a)
+			      : ((kind == 2) ? parse_layer_mosaic_map(raw_a) : parse_layer_blur_map(raw_a));
+	auto mb = (kind == 1) ? parse_layer_exposure_map(raw_b)
+			      : ((kind == 2) ? parse_layer_mosaic_map(raw_b) : parse_layer_blur_map(raw_b));
 	std::unordered_map<std::string, float> out;
 	out.reserve(ma.size() + mb.size());
 	for (const auto &kv : ma) {
@@ -96,7 +98,8 @@ std::string lerp_override_map_str(const std::string &raw_a, const std::string &r
 			out[kv.first] = lerpf(0.0f, kv.second, s);
 		}
 	}
-	return is_exposure ? serialize_layer_exposure_map(out) : serialize_layer_blur_map(out);
+	return (kind == 1) ? serialize_layer_exposure_map(out)
+			   : ((kind == 2) ? serialize_layer_mosaic_map(out) : serialize_layer_blur_map(out));
 }
 
 Color3 read_color(obs_data_t *s, const char *key, const Color3 &def)
@@ -151,8 +154,10 @@ void set_obs_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "character_sources", d.character_sources.c_str());
 	obs_data_set_default_string(s, "ui_bypass_sources", d.ui_bypass_sources.c_str());
 	obs_data_set_default_string(s, "blur_bypass_sources", d.blur_bypass_sources.c_str());
+	obs_data_set_default_string(s, "mosaic_sources", d.mosaic_sources.c_str());
 	obs_data_set_default_string(s, "layer_blur_overrides", d.layer_blur_overrides.c_str());
 	obs_data_set_default_string(s, "layer_exposure_overrides", d.layer_exposure_overrides.c_str());
+	obs_data_set_default_string(s, "layer_mosaic_overrides", d.layer_mosaic_overrides.c_str());
 	obs_data_set_default_double(s, "master_strength", d.master_strength);
 	obs_data_set_default_int(s, "quality_tier", d.quality_tier);
 	obs_data_set_default_bool(s, "ab_compare_enabled", d.ab_compare_enabled);
@@ -251,6 +256,7 @@ void set_obs_defaults(obs_data_t *s)
 	set_default_color(s, "vignette_color", d.vignette_color);
 	obs_data_set_default_double(s, "grain_strength", d.grain_strength);
 	obs_data_set_default_double(s, "grain_size", d.grain_size);
+	obs_data_set_default_double(s, "sharpen_strength", d.sharpen_strength);
 
 	obs_data_set_default_bool(s, "color_enabled", d.color_enabled);
 	obs_data_set_default_double(s, "exposure", d.exposure);
@@ -275,6 +281,8 @@ void set_obs_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "fx_glitch", d.fx_glitch);
 	obs_data_set_default_double(s, "fx_signal_wave", d.fx_signal_wave);
 	obs_data_set_default_double(s, "fx_flicker", d.fx_flicker);
+	obs_data_set_default_double(s, "fx_mosaic", d.fx_mosaic);
+	obs_data_set_default_int(s, "fx_mosaic_target", d.fx_mosaic_target);
 
 	obs_data_set_default_bool(s, "stage_enabled", d.stage_enabled);
 	obs_data_set_default_double(s, "stage_beam_strength", d.stage_beam_strength);
@@ -306,10 +314,19 @@ void set_obs_defaults(obs_data_t *s)
 	obs_data_set_default_double(s, "cam_parallax", d.cam_parallax);
 	obs_data_set_default_double(s, "cam_dof_rack", d.cam_dof_rack);
 	obs_data_set_default_double(s, "cam_handheld", d.cam_handheld);
+	obs_data_set_default_int(s, "cam_motion_mode", d.cam_motion_mode);
+	obs_data_set_default_double(s, "cam_motion_speed", d.cam_motion_speed);
+	obs_data_set_default_double(s, "cam_motion_amp", d.cam_motion_amp);
 	obs_data_set_default_int(s, "cam_transition_style", d.cam_transition_style);
 	obs_data_set_default_double(s, "cam_transition_dur", d.cam_transition_dur);
 	obs_data_set_default_bool(s, "cam_sync_preset_transition", d.cam_sync_preset_transition);
 	obs_data_set_default_string(s, "active_camera_shot_id", d.active_camera_shot_id.c_str());
+	obs_data_set_default_bool(s, "cam_beat_enabled", d.cam_beat_enabled);
+	obs_data_set_default_string(s, "cam_beat_audio_source", d.cam_beat_audio_source.c_str());
+	obs_data_set_default_int(s, "cam_beat_group_size", d.cam_beat_group_size);
+	obs_data_set_default_int(s, "cam_beat_switch_groups", d.cam_beat_switch_groups);
+	obs_data_set_default_double(s, "cam_beat_sensitivity", d.cam_beat_sensitivity);
+	obs_data_set_default_int(s, "cam_beat_order", d.cam_beat_order);
 }
 
 FxParams load_from_obs_data(obs_data_t *s)
@@ -329,10 +346,14 @@ FxParams load_from_obs_data(obs_data_t *s)
 		// Seamless upgrade for pre-v0.9.2 scenes: legacy unified "豁免" bypassed both FX and blur
 		p.blur_bypass_sources = p.ui_bypass_sources;
 	}
+	const char *ms = obs_data_get_string(s, "mosaic_sources");
+	p.mosaic_sources = ms ? ms : "";
 	const char *lb = obs_data_get_string(s, "layer_blur_overrides");
 	p.layer_blur_overrides = lb ? lb : "";
 	const char *le = obs_data_get_string(s, "layer_exposure_overrides");
 	p.layer_exposure_overrides = le ? le : "";
+	const char *lm = obs_data_get_string(s, "layer_mosaic_overrides");
+	p.layer_mosaic_overrides = lm ? lm : "";
 	p.master_strength = static_cast<float>(obs_data_get_double(s, "master_strength"));
 	p.quality_tier = static_cast<int>(obs_data_get_int(s, "quality_tier"));
 	p.ab_compare_enabled = obs_data_get_bool(s, "ab_compare_enabled");
@@ -434,6 +455,7 @@ FxParams load_from_obs_data(obs_data_t *s)
 	p.vignette_color = read_color(s, "vignette_color", p.vignette_color);
 	p.grain_strength = static_cast<float>(obs_data_get_double(s, "grain_strength"));
 	p.grain_size = static_cast<float>(obs_data_get_double(s, "grain_size"));
+	p.sharpen_strength = std::clamp(static_cast<float>(obs_data_get_double(s, "sharpen_strength")), 0.0f, 1.50f);
 
 	p.color_enabled = obs_data_get_bool(s, "color_enabled");
 	p.exposure = static_cast<float>(obs_data_get_double(s, "exposure"));
@@ -459,6 +481,8 @@ FxParams load_from_obs_data(obs_data_t *s)
 	p.fx_glitch = static_cast<float>(obs_data_get_double(s, "fx_glitch"));
 	p.fx_signal_wave = static_cast<float>(obs_data_get_double(s, "fx_signal_wave"));
 	p.fx_flicker = static_cast<float>(obs_data_get_double(s, "fx_flicker"));
+	p.fx_mosaic = std::clamp(static_cast<float>(obs_data_get_double(s, "fx_mosaic")), 0.0f, 64.0f);
+	p.fx_mosaic_target = std::clamp(static_cast<int>(obs_data_get_int(s, "fx_mosaic_target")), 0, 3);
 
 	p.stage_enabled = obs_data_get_bool(s, "stage_enabled");
 	p.stage_beam_strength = static_cast<float>(obs_data_get_double(s, "stage_beam_strength"));
@@ -497,6 +521,15 @@ FxParams load_from_obs_data(obs_data_t *s)
 				 : 0.65f;
 	p.cam_dof_rack = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_dof_rack")), -8.0f, 24.0f);
 	p.cam_handheld = std::clamp(static_cast<float>(obs_data_get_double(s, "cam_handheld")), 0.0f, 1.0f);
+	p.cam_motion_mode = std::clamp(static_cast<int>(obs_data_get_int(s, "cam_motion_mode")), 0, 7);
+	p.cam_motion_speed =
+		has_key("cam_motion_speed")
+			? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_motion_speed")), -2.0f, 2.0f)
+			: 0.45f;
+	p.cam_motion_amp =
+		has_key("cam_motion_amp")
+			? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_motion_amp")), 0.0f, 1.50f)
+			: 0.35f;
 	p.cam_transition_style = std::clamp(static_cast<int>(obs_data_get_int(s, "cam_transition_style")), 0, 5);
 	p.cam_transition_dur =
 		has_key("cam_transition_dur")
@@ -506,6 +539,22 @@ FxParams load_from_obs_data(obs_data_t *s)
 		has_key("cam_sync_preset_transition") ? obs_data_get_bool(s, "cam_sync_preset_transition") : true;
 	const char *csid = obs_data_get_string(s, "active_camera_shot_id");
 	p.active_camera_shot_id = csid ? csid : "";
+	p.cam_beat_enabled = has_key("cam_beat_enabled") ? obs_data_get_bool(s, "cam_beat_enabled") : false;
+	const char *bas = obs_data_get_string(s, "cam_beat_audio_source");
+	p.cam_beat_audio_source = (bas && bas[0]) ? bas : "__TRACK_0__";
+	p.cam_beat_group_size =
+		has_key("cam_beat_group_size")
+			? std::clamp(static_cast<int>(obs_data_get_int(s, "cam_beat_group_size")), 1, 16)
+			: 4;
+	p.cam_beat_switch_groups =
+		has_key("cam_beat_switch_groups")
+			? std::clamp(static_cast<int>(obs_data_get_int(s, "cam_beat_switch_groups")), 1, 16)
+			: 2;
+	p.cam_beat_sensitivity =
+		has_key("cam_beat_sensitivity")
+			? std::clamp(static_cast<float>(obs_data_get_double(s, "cam_beat_sensitivity")), 0.0f, 1.0f)
+			: 0.55f;
+	p.cam_beat_order = std::clamp(static_cast<int>(obs_data_get_int(s, "cam_beat_order")), 0, 2);
 
 	return p;
 }
@@ -518,8 +567,10 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	obs_data_set_string(s, "character_sources", p.character_sources.c_str());
 	obs_data_set_string(s, "ui_bypass_sources", p.ui_bypass_sources.c_str());
 	obs_data_set_string(s, "blur_bypass_sources", p.blur_bypass_sources.c_str());
+	obs_data_set_string(s, "mosaic_sources", p.mosaic_sources.c_str());
 	obs_data_set_string(s, "layer_blur_overrides", p.layer_blur_overrides.c_str());
 	obs_data_set_string(s, "layer_exposure_overrides", p.layer_exposure_overrides.c_str());
+	obs_data_set_string(s, "layer_mosaic_overrides", p.layer_mosaic_overrides.c_str());
 	obs_data_set_double(s, "master_strength", p.master_strength);
 	obs_data_set_int(s, "quality_tier", p.quality_tier);
 	obs_data_set_bool(s, "ab_compare_enabled", p.ab_compare_enabled);
@@ -618,6 +669,7 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	write_color(s, "vignette_color", p.vignette_color);
 	obs_data_set_double(s, "grain_strength", p.grain_strength);
 	obs_data_set_double(s, "grain_size", p.grain_size);
+	obs_data_set_double(s, "sharpen_strength", p.sharpen_strength);
 
 	obs_data_set_bool(s, "color_enabled", p.color_enabled);
 	obs_data_set_double(s, "exposure", p.exposure);
@@ -642,6 +694,8 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	obs_data_set_double(s, "fx_glitch", p.fx_glitch);
 	obs_data_set_double(s, "fx_signal_wave", p.fx_signal_wave);
 	obs_data_set_double(s, "fx_flicker", p.fx_flicker);
+	obs_data_set_double(s, "fx_mosaic", p.fx_mosaic);
+	obs_data_set_int(s, "fx_mosaic_target", p.fx_mosaic_target);
 
 	obs_data_set_bool(s, "stage_enabled", p.stage_enabled);
 	obs_data_set_double(s, "stage_beam_strength", p.stage_beam_strength);
@@ -673,18 +727,29 @@ void save_to_obs_data(const FxParams &p, obs_data_t *s)
 	obs_data_set_double(s, "cam_parallax", p.cam_parallax);
 	obs_data_set_double(s, "cam_dof_rack", p.cam_dof_rack);
 	obs_data_set_double(s, "cam_handheld", p.cam_handheld);
+	obs_data_set_int(s, "cam_motion_mode", p.cam_motion_mode);
+	obs_data_set_double(s, "cam_motion_speed", p.cam_motion_speed);
+	obs_data_set_double(s, "cam_motion_amp", p.cam_motion_amp);
 	obs_data_set_int(s, "cam_transition_style", p.cam_transition_style);
 	obs_data_set_double(s, "cam_transition_dur", p.cam_transition_dur);
 	obs_data_set_bool(s, "cam_sync_preset_transition", p.cam_sync_preset_transition);
 	obs_data_set_string(s, "active_camera_shot_id", p.active_camera_shot_id.c_str());
+	obs_data_set_bool(s, "cam_beat_enabled", p.cam_beat_enabled);
+	obs_data_set_string(s, "cam_beat_audio_source", p.cam_beat_audio_source.c_str());
+	obs_data_set_int(s, "cam_beat_group_size", p.cam_beat_group_size);
+	obs_data_set_int(s, "cam_beat_switch_groups", p.cam_beat_switch_groups);
+	obs_data_set_double(s, "cam_beat_sensitivity", p.cam_beat_sensitivity);
+	obs_data_set_int(s, "cam_beat_order", p.cam_beat_order);
 }
 
 FxParams make_neutral_reset_params()
 {
 	FxParams p{};
 	p.active_preset_id.clear();
+	p.mosaic_sources.clear();
 	p.layer_blur_overrides.clear();
 	p.layer_exposure_overrides.clear();
+	p.layer_mosaic_overrides.clear();
 	p.master_strength = 1.0f;
 
 	p.char_exposure = 0.0f;
@@ -735,6 +800,7 @@ FxParams make_neutral_reset_params()
 	p.chromatic_aberration = 0.0f;
 	p.vignette_strength = 0.0f;
 	p.grain_strength = 0.0f;
+	p.sharpen_strength = 0.0f;
 
 	p.color_enabled = false;
 	p.exposure = 0.0f;
@@ -755,6 +821,8 @@ FxParams make_neutral_reset_params()
 	p.fx_glitch = 0.0f;
 	p.fx_signal_wave = 0.0f;
 	p.fx_flicker = 0.0f;
+	p.fx_mosaic = 0.0f;
+	p.fx_mosaic_target = 0;
 
 	p.stage_enabled = false;
 	p.stage_beam_strength = 0.0f;
@@ -775,7 +843,11 @@ FxParams make_neutral_reset_params()
 	p.cam_parallax = 0.65f;
 	p.cam_dof_rack = 0.0f;
 	p.cam_handheld = 0.0f;
+	p.cam_motion_mode = 0;
+	p.cam_motion_speed = 0.45f;
+	p.cam_motion_amp = 0.35f;
 	p.active_camera_shot_id.clear();
+	p.cam_beat_enabled = false;
 	return p;
 }
 
@@ -800,10 +872,11 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.light_color = lerp_color_linear(a.light_color, b.light_color, s);
 	o.shadow_color = lerp_color_linear(a.shadow_color, b.shadow_color, s);
 
-	// Smoothly interpolate per-layer blurs & exposures when switching presets
-	o.layer_blur_overrides = lerp_override_map_str(a.layer_blur_overrides, b.layer_blur_overrides, s, false);
+	// Smoothly interpolate per-layer blurs, exposures & mosaics when switching presets
+	o.layer_blur_overrides = lerp_override_map_str(a.layer_blur_overrides, b.layer_blur_overrides, s, 0);
 	o.layer_exposure_overrides =
-		lerp_override_map_str(a.layer_exposure_overrides, b.layer_exposure_overrides, s, true);
+		lerp_override_map_str(a.layer_exposure_overrides, b.layer_exposure_overrides, s, 1);
+	o.layer_mosaic_overrides = lerp_override_map_str(a.layer_mosaic_overrides, b.layer_mosaic_overrides, s, 2);
 
 	// Gentle mid-transition dip when master key light flips >105 deg across character so rim/shadow crossfade cleanly
 	const float key_flip = std::clamp((angle_diff_abs_deg(a.light_angle_deg, b.light_angle_deg) - 105.0f) / 75.0f,
@@ -926,6 +999,7 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.vignette_color = lerp_color_active(a.vignette_color, vig_on_a, b.vignette_color, vig_on_b, s);
 	o.grain_strength = lerpf(a.grain_strength * an, b.grain_strength * bn, s);
 	o.grain_size = lerpf(a.grain_size, b.grain_size, s);
+	o.sharpen_strength = lerpf(a.sharpen_strength, b.sharpen_strength, s);
 
 	o.color_enabled = a.color_enabled || b.color_enabled;
 	float ac = a.color_enabled ? 1.0f : 0.0f;
@@ -979,6 +1053,8 @@ FxParams lerp_params(const FxParams &a, const FxParams &b, float t)
 	o.fx_glitch = lerpf(a.fx_glitch * af, b.fx_glitch * bf, s);
 	o.fx_signal_wave = lerpf(a.fx_signal_wave * af, b.fx_signal_wave * bf, s);
 	o.fx_flicker = lerpf(a.fx_flicker * af, b.fx_flicker * bf, s);
+	o.fx_mosaic = lerpf(a.fx_mosaic, b.fx_mosaic, s);
+	o.fx_mosaic_target = (b.fx_mosaic > 0.5f) ? b.fx_mosaic_target : a.fx_mosaic_target;
 
 	o.stage_enabled = a.stage_enabled || b.stage_enabled;
 	float ast = a.stage_enabled ? 1.0f : 0.0f;
@@ -1077,7 +1153,11 @@ bool is_camera_pose_active(const FxParams &p)
 {
 	if (!p.cam_enabled)
 		return false;
-	return std::abs(p.cam_pan_x) > 0.0005f || std::abs(p.cam_pan_y) > 0.0005f ||
+	const bool motion_on = (p.cam_motion_mode != 0) &&
+			       (p.cam_motion_mode == static_cast<int>(CamMotionMode::ContinuousSpin)
+					? std::abs(p.cam_motion_speed) > 0.002f
+					: (p.cam_motion_amp > 0.002f && std::abs(p.cam_motion_speed) > 0.002f));
+	return motion_on || std::abs(p.cam_pan_x) > 0.0005f || std::abs(p.cam_pan_y) > 0.0005f ||
 	       std::abs(p.cam_zoom - 1.0f) > 0.0005f || std::abs(p.cam_roll_deg) > 0.01f ||
 	       std::abs(p.cam_dof_rack) > 0.01f || p.cam_handheld > 0.002f;
 }
@@ -1183,6 +1263,48 @@ std::string serialize_layer_exposure_map(const std::unordered_map<std::string, f
 	for (const auto &kv : map) {
 		if (!kv.first.empty() && std::isfinite(kv.second) && std::abs(kv.second) > 0.005f)
 			items.emplace_back(kv.first, std::clamp(kv.second, -3.0f, 2.0f));
+	}
+	std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+	std::ostringstream oss;
+	for (size_t i = 0; i < items.size(); ++i) {
+		if (i > 0)
+			oss << "\n";
+		oss << items[i].first << "=" << items[i].second;
+	}
+	return oss.str();
+}
+
+std::unordered_map<std::string, float> parse_layer_mosaic_map(const std::string &raw)
+{
+	std::unordered_map<std::string, float> out;
+	std::stringstream ss(raw);
+	std::string line;
+	while (std::getline(ss, line)) {
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.pop_back();
+		size_t eq = line.rfind('=');
+		if (eq == std::string::npos || eq == 0)
+			continue;
+		std::string name = line.substr(0, eq);
+		std::string val_s = line.substr(eq + 1);
+		try {
+			float v = std::stof(val_s);
+			if (std::isfinite(v) && v > 0.5f) {
+				out[name] = std::clamp(v, 0.0f, 64.0f);
+			}
+		} catch (...) {
+		}
+	}
+	return out;
+}
+
+std::string serialize_layer_mosaic_map(const std::unordered_map<std::string, float> &map)
+{
+	std::vector<std::pair<std::string, float>> items;
+	items.reserve(map.size());
+	for (const auto &kv : map) {
+		if (!kv.first.empty() && std::isfinite(kv.second) && kv.second > 0.5f)
+			items.emplace_back(kv.first, std::clamp(kv.second, 0.0f, 64.0f));
 	}
 	std::sort(items.begin(), items.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
 	std::ostringstream oss;

@@ -28,6 +28,8 @@ uniform float4 cam_ch_m;
 uniform float2 cam_ch_t;
 uniform float4 cam_fg_m;
 uniform float2 cam_fg_t;
+uniform float  mosaic_bg_px;
+uniform float  mosaic_char_px;
 
 // Grounded Exposure & Subtractive Chiaroscuro Sculpture
 uniform float  bg_exposure_ev;
@@ -117,6 +119,15 @@ float2 xform_cam(float2 uv, float4 m, float2 t)
 float2 xform_vec(float2 v, float4 m)
 {
 	return float2(dot(v, m.xy), dot(v, m.zw));
+}
+
+float2 quantize_mosaic(float2 uv, float block_px)
+{
+	if (block_px <= 0.5) {
+		return uv;
+	}
+	float2 cell = max(block_px * texel_size, texel_size);
+	return (floor(uv / cell) + 0.5) * cell;
 }
 
 float oob_mask(float2 uv)
@@ -220,7 +231,8 @@ float eval_back_dust(float2 uv, float t)
 float4 PSSceneCompositeLit(VertData v_in) : TARGET
 {
 	float2 uv = v_in.uv;
-	float2 uv_ch = xform_cam(uv, cam_ch_m, cam_ch_t);
+	float2 uv_ch_raw = xform_cam(uv, cam_ch_m, cam_ch_t);
+	float2 uv_ch = (mosaic_char_px > 0.5) ? xform_cam(quantize_mosaic(uv, mosaic_char_px), cam_ch_m, cam_ch_t) : uv_ch_raw;
 
 	// Shared key pool & theatrical circular followspot (evaluated at most ONCE per pixel!)
 	bool any_pool = (bg_ambient_dim > 0.001 || char_ambient_dim > 0.001 || char_dir_shade > 0.001 ||
@@ -247,13 +259,14 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 	if (has_bg_layer > 0.5) {
 		float3 bg_rgb = float3(0.0, 0.0, 0.0);
 		float bg_a = 0.0;
+		float2 uv_bg_scr = quantize_mosaic(uv, mosaic_bg_px);
 
 		if (bg_is_linear > 0.5) {
-			float4 bg_s = bg_tex.Sample(linearClamp, uv);
+			float4 bg_s = bg_tex.Sample(linearClamp, clamp(uv_bg_scr, 0.0, 1.0));
 			bg_rgb = max(bg_s.rgb, 0.0);
 			bg_a = saturate(bg_s.a);
 		} else {
-			float4 bg_s = bg_tex.Sample(linearClamp, clamp(xform_cam(uv, cam_bg_m, cam_bg_t), 0.0, 1.0));
+			float4 bg_s = bg_tex.Sample(linearClamp, clamp(xform_cam(uv_bg_scr, cam_bg_m, cam_bg_t), 0.0, 1.0));
 			float3 bg_str;
 			decode_srgb_premul(bg_s, bg_str, bg_a);
 			bg_rgb = bg_str * bg_a;
@@ -295,7 +308,7 @@ float4 PSSceneCompositeLit(VertData v_in) : TARGET
 				};
 				float2 shadow_shift = light_dir * cast_shadow_offset * texel_size;
 				shadow_shift.x += (uv.y - 0.5) * light_dir.x * cast_shadow_offset * 0.22 * texel_size.x;
-				float2 base_uv = uv_ch + xform_vec(shadow_shift, cam_ch_m);
+				float2 base_uv = uv_ch_raw + xform_vec(shadow_shift, cam_ch_m);
 				float2 blur_scale = cast_shadow_blur * texel_size;
 
 				float sh_alpha = 0.0;

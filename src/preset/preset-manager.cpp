@@ -277,6 +277,8 @@ QJsonObject params_to_json(const FxParams &p, const QString &preset_dir)
 	o["vignette_color"] = color_to_json(p.vignette_color);
 	o["grain_strength"] = p.grain_strength;
 	o["grain_size"] = p.grain_size;
+	if (p.sharpen_strength > 0.001f)
+		o["sharpen_strength"] = p.sharpen_strength;
 
 	o["color_enabled"] = p.color_enabled;
 	o["exposure"] = p.exposure;
@@ -309,6 +311,10 @@ QJsonObject params_to_json(const FxParams &p, const QString &preset_dir)
 	o["fx_glitch"] = p.fx_glitch;
 	o["fx_signal_wave"] = p.fx_signal_wave;
 	o["fx_flicker"] = p.fx_flicker;
+	if (p.fx_mosaic > 0.5f) {
+		o["fx_mosaic"] = p.fx_mosaic;
+		o["fx_mosaic_target"] = p.fx_mosaic_target;
+	}
 
 	o["stage_enabled"] = p.stage_enabled;
 	o["stage_beam_strength"] = p.stage_beam_strength;
@@ -428,6 +434,7 @@ FxParams params_from_json(const QJsonObject &o, const QString &preset_dir)
 	p.vignette_color = color_from_json(o, "vignette_color", p.vignette_color);
 	p.grain_strength = f_get(o, "grain_strength", p.grain_strength);
 	p.grain_size = f_get(o, "grain_size", p.grain_size);
+	p.sharpen_strength = std::clamp(f_get(o, "sharpen_strength", p.sharpen_strength), 0.0f, 1.50f);
 
 	p.color_enabled = b_get(o, "color_enabled", p.color_enabled);
 	p.exposure = f_get(o, "exposure", p.exposure);
@@ -457,6 +464,8 @@ FxParams params_from_json(const QJsonObject &o, const QString &preset_dir)
 	p.fx_glitch = f_get(o, "fx_glitch", p.fx_glitch);
 	p.fx_signal_wave = f_get(o, "fx_signal_wave", p.fx_signal_wave);
 	p.fx_flicker = f_get(o, "fx_flicker", p.fx_flicker);
+	p.fx_mosaic = std::clamp(f_get(o, "fx_mosaic", p.fx_mosaic), 0.0f, 64.0f);
+	p.fx_mosaic_target = std::clamp(o.value("fx_mosaic_target").toInt(p.fx_mosaic_target), 0, 3);
 
 	p.stage_enabled = b_get(o, "stage_enabled", p.stage_enabled);
 	p.stage_beam_strength = f_get(o, "stage_beam_strength", p.stage_beam_strength);
@@ -866,12 +875,12 @@ void PresetManager::set_auto_follow_scene(bool enabled)
 std::vector<CameraShot> PresetManager::default_camera_shots()
 {
 	return {
-		{"shot_wide", L("全景机位", "Wide Shot"), 0.0f, 0.0f, 1.00f, 0.0f, 0.65f, 0.0f, 0.0f, ""},
-		{"shot_medium", L("半身访谈", "Medium"), 0.0f, -0.07f, 1.28f, 0.0f, 0.75f, 3.0f, 0.06f, ""},
-		{"shot_closeup", L("表情特写", "Close-Up"), 0.0f, -0.14f, 1.68f, 0.0f, 0.95f, 8.5f, 0.10f, ""},
-		{"shot_left", L("左侧三分", "Left 1/3"), 0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, ""},
-		{"shot_right", L("右侧三分", "Right 1/3"), -0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, ""},
-		{"shot_dramatic", L("戏剧特写", "Dramatic"), 0.03f, -0.11f, 1.55f, -3.2f, 1.15f, 11.0f, 0.18f, ""},
+		{"shot_wide", L("全景机位", "Wide Shot"), 0.0f, 0.0f, 1.00f, 0.0f, 0.65f, 0.0f, 0.0f, 0, 0.45f, 0.35f, ""},
+		{"shot_medium", L("半身访谈", "Medium"), 0.0f, -0.07f, 1.28f, 0.0f, 0.75f, 3.0f, 0.06f, 0, 0.45f, 0.35f, ""},
+		{"shot_closeup", L("表情特写", "Close-Up"), 0.0f, -0.14f, 1.68f, 0.0f, 0.95f, 8.5f, 0.10f, 0, 0.45f, 0.35f, ""},
+		{"shot_left", L("左侧三分", "Left 1/3"), 0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, 0, 0.45f, 0.35f, ""},
+		{"shot_right", L("右侧三分", "Right 1/3"), -0.14f, -0.05f, 1.26f, 0.0f, 0.80f, 3.5f, 0.05f, 0, 0.45f, 0.35f, ""},
+		{"shot_dramatic", L("戏剧特写", "Dramatic"), 0.03f, -0.11f, 1.55f, -3.2f, 1.15f, 11.0f, 0.18f, 0, 0.45f, 0.35f, ""},
 	};
 }
 
@@ -931,6 +940,9 @@ void PresetManager::ensure_camera_shots_loaded() const
 				s.parallax = std::clamp(f_get(o, "parallax", 0.65f), 0.0f, 1.60f);
 				s.dof_rack = std::clamp(f_get(o, "dof_rack", 0.0f), -8.0f, 24.0f);
 				s.handheld = std::clamp(f_get(o, "handheld", 0.0f), 0.0f, 1.0f);
+				s.motion_mode = std::clamp(o.value("motion_mode").toInt(0), 0, 7);
+				s.motion_speed = std::clamp(f_get(o, "motion_speed", 0.45f), -2.0f, 2.0f);
+				s.motion_amp = std::clamp(f_get(o, "motion_amp", 0.35f), 0.0f, 1.50f);
 				s.linked_preset_id = o.value("linked_preset_id").toString("").trimmed().toStdString();
 				camera_shots_.push_back(std::move(s));
 			}
@@ -956,6 +968,11 @@ void PresetManager::write_camera_shots_file() const
 		o["parallax"] = static_cast<double>(s.parallax);
 		o["dof_rack"] = static_cast<double>(s.dof_rack);
 		o["handheld"] = static_cast<double>(s.handheld);
+		if (s.motion_mode != 0) {
+			o["motion_mode"] = s.motion_mode;
+			o["motion_speed"] = static_cast<double>(s.motion_speed);
+			o["motion_amp"] = static_cast<double>(s.motion_amp);
+		}
 		if (!s.linked_preset_id.empty())
 			o["linked_preset_id"] = QString::fromStdString(s.linked_preset_id);
 		arr.append(o);
@@ -974,12 +991,21 @@ void PresetManager::write_camera_shots_file() const
 
 const std::vector<CameraShot> &PresetManager::camera_shots() const
 {
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
+	ensure_camera_shots_loaded();
+	return camera_shots_;
+}
+
+std::vector<CameraShot> PresetManager::camera_shots_copy() const
+{
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
 	ensure_camera_shots_loaded();
 	return camera_shots_;
 }
 
 const CameraShot *PresetManager::find_camera_shot_by_id(const std::string &id) const
 {
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
 	ensure_camera_shots_loaded();
 	for (const auto &s : camera_shots_) {
 		if (s.id == id)
@@ -990,12 +1016,14 @@ const CameraShot *PresetManager::find_camera_shot_by_id(const std::string &id) c
 
 const CameraShot *PresetManager::camera_shot_at(size_t index) const
 {
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
 	ensure_camera_shots_loaded();
 	return (index < camera_shots_.size()) ? &camera_shots_[index] : nullptr;
 }
 
 void PresetManager::save_camera_shots(const std::vector<CameraShot> &shots)
 {
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
 	ensure_camera_shots_loaded();
 	camera_shots_ = shots;
 	if (camera_shots_.empty())
@@ -1005,6 +1033,7 @@ void PresetManager::save_camera_shots(const std::vector<CameraShot> &shots)
 
 void PresetManager::reset_default_camera_shots()
 {
+	std::lock_guard<std::mutex> lock(camera_shots_mutex_);
 	camera_shots_loaded_ = true;
 	camera_shots_ = default_camera_shots();
 	write_camera_shots_file();

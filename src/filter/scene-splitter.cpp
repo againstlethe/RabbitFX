@@ -156,6 +156,31 @@ bool items_have_any_in_set(const std::vector<obs_sceneitem_t *> &items, const Fa
 	return false;
 }
 
+bool items_have_any_mosaic(const std::vector<obs_sceneitem_t *> &items, const FastStringSet &mosaic_set,
+			   const FastBlurMap &layer_mosaic_map, float global_selected_mosaic)
+{
+	if (items.empty())
+		return false;
+	const bool check_set = (global_selected_mosaic > 0.5f) && !mosaic_set.empty();
+	if (!check_set && layer_mosaic_map.empty())
+		return false;
+	for (obs_sceneitem_t *item : items) {
+		obs_source_t *src = obs_sceneitem_get_source(item);
+		const char *nm = src ? obs_source_get_name(src) : nullptr;
+		if (!nm || !nm[0])
+			continue;
+		std::string_view sv(nm);
+		if (check_set && mosaic_set.find(sv) != mosaic_set.end())
+			return true;
+		if (!layer_mosaic_map.empty()) {
+			auto it = layer_mosaic_map.find(sv);
+			if (it != layer_mosaic_map.end() && it->second > 0.5f)
+				return true;
+		}
+	}
+	return false;
+}
+
 struct SyncChildrenCtx {
 	SceneSplitter *splitter;
 	bool scene_resized;
@@ -187,6 +212,7 @@ void SceneSplitter::destroy()
 	bokeh_p_bokeh_boost_ = nullptr;
 	bokeh_p_input_is_srgb_ = nullptr;
 	bokeh_p_layer_exposure_ev_ = nullptr;
+	bokeh_p_layer_mosaic_px_ = nullptr;
 	bokeh_p_cam_zero_oob_ = nullptr;
 	def_p_image_ = nullptr;
 
@@ -226,6 +252,7 @@ void SceneSplitter::cache_bokeh_params(gs_effect_t *bokeh_eff)
 		bokeh_p_bokeh_boost_ = gs_effect_get_param_by_name(bokeh_eff, "bokeh_boost");
 		bokeh_p_input_is_srgb_ = gs_effect_get_param_by_name(bokeh_eff, "input_is_srgb");
 		bokeh_p_layer_exposure_ev_ = gs_effect_get_param_by_name(bokeh_eff, "layer_exposure_ev");
+		bokeh_p_layer_mosaic_px_ = gs_effect_get_param_by_name(bokeh_eff, "layer_mosaic_px");
 		bokeh_p_cam_zero_oob_ = gs_effect_get_param_by_name(bokeh_eff, "cam_zero_oob");
 	}
 	if (!def_p_image_) {
@@ -419,7 +446,7 @@ void SceneSplitter::render_scene_item(obs_sceneitem_t *item, uint32_t canvas_w, 
 }
 
 void SceneSplitter::render_scene_item_with_exposure(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h,
-						    float exposure_ev, gs_effect_t *bokeh_eff)
+						    float exposure_ev, float mosaic_px, gs_effect_t *bokeh_eff)
 {
 	cache_bokeh_params(bokeh_eff);
 
@@ -442,7 +469,7 @@ void SceneSplitter::render_scene_item_with_exposure(obs_sceneitem_t *item, uint3
 	if (!src_tex)
 		return;
 
-	// 2. Apply physical linear exposure in a single 1-tap pass directly onto the bucket RT
+	// 2. Apply physical linear exposure and/or crisp anti-flicker square mosaic in a single pass onto the bucket RT
 	gs_viewport_push();
 	gs_projection_push();
 	gs_matrix_push();
@@ -458,12 +485,24 @@ void SceneSplitter::render_scene_item_with_exposure(obs_sceneitem_t *item, uint3
 
 	if (bokeh_p_image_)
 		gs_effect_set_texture(bokeh_p_image_, src_tex);
+	if (bokeh_p_texel_size_) {
+		struct vec2 ts;
+		vec2_set(&ts, 1.0f / static_cast<float>(canvas_w), 1.0f / static_cast<float>(canvas_h));
+		gs_effect_set_vec2(bokeh_p_texel_size_, &ts);
+	}
 	if (bokeh_p_layer_exposure_ev_)
 		gs_effect_set_float(bokeh_p_layer_exposure_ev_, exposure_ev);
+	if (bokeh_p_layer_mosaic_px_) {
+		const float res_scale = static_cast<float>(canvas_h) / 1080.0f;
+		gs_effect_set_float(bokeh_p_layer_mosaic_px_, (mosaic_px > 0.5f) ? (mosaic_px * res_scale) : 0.0f);
+	}
 
 	while (gs_effect_loop(bokeh_eff, "LayerExposure")) {
 		gs_draw_sprite(nullptr, 0, canvas_w, canvas_h);
 	}
+
+	if (bokeh_p_layer_mosaic_px_)
+		gs_effect_set_float(bokeh_p_layer_mosaic_px_, 0.0f);
 
 	gs_blend_state_pop();
 	gs_matrix_pop();
@@ -472,8 +511,8 @@ void SceneSplitter::render_scene_item_with_exposure(obs_sceneitem_t *item, uint3
 }
 
 void SceneSplitter::render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t canvas_w, uint32_t canvas_h,
-						 float blur_px, float exposure_ev, float bokeh_boost, int quality_tier,
-						 gs_effect_t *bokeh_eff)
+						 float blur_px, float exposure_ev, float mosaic_px, float bokeh_boost,
+						 int quality_tier, gs_effect_t *bokeh_eff)
 {
 	cache_bokeh_params(bokeh_eff);
 
@@ -563,12 +602,18 @@ void SceneSplitter::render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t
 		gs_effect_set_float(bokeh_p_input_is_srgb_, iris_in_srgb ? 1.0f : 0.0f);
 	if (bokeh_p_layer_exposure_ev_)
 		gs_effect_set_float(bokeh_p_layer_exposure_ev_, exposure_ev);
+	if (bokeh_p_layer_mosaic_px_) {
+		gs_effect_set_float(bokeh_p_layer_mosaic_px_,
+				    (mosaic_px > 0.5f) ? ((mosaic_px * res_scale) / static_cast<float>(div)) : 0.0f);
+	}
 	if (bokeh_p_cam_zero_oob_)
 		gs_effect_set_float(bokeh_p_cam_zero_oob_, 0.0f);
 
 	while (gs_effect_loop(bokeh_eff, tech)) {
 		gs_draw_sprite(nullptr, 0, bw, bh);
 	}
+	if (bokeh_p_layer_mosaic_px_)
+		gs_effect_set_float(bokeh_p_layer_mosaic_px_, 0.0f);
 	gs_blend_state_pop();
 	gs_texrender_end(blur_rt);
 
@@ -607,9 +652,11 @@ void SceneSplitter::render_scene_item_with_bokeh(obs_sceneitem_t *item, uint32_t
 
 void SceneSplitter::clear_and_render_items(LazyRT &target_slot, uint32_t width, uint32_t height,
 					   const std::vector<obs_sceneitem_t *> &items, bool scene_resized,
-					   const FastStringSet &blur_bypass_set, const FastBlurMap &layer_blur_map,
-					   const FastBlurMap &layer_exposure_map, float fallback_global_blur,
-					   float bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff)
+					   const FastStringSet &blur_bypass_set, const FastStringSet &mosaic_set,
+					   const FastBlurMap &layer_blur_map, const FastBlurMap &layer_exposure_map,
+					   const FastBlurMap &layer_mosaic_map, float global_selected_mosaic,
+					   float fallback_global_blur, float bokeh_boost, int quality_tier,
+					   gs_effect_t *bokeh_eff)
 {
 	for (obs_sceneitem_t *item : items) {
 		sync_item_transform(item, scene_resized);
@@ -636,6 +683,19 @@ void SceneSplitter::clear_and_render_items(LazyRT &target_slot, uint32_t width, 
 		const bool is_blur_exempt =
 			!sv.empty() && !blur_bypass_set.empty() && blur_bypass_set.find(sv) != blur_bypass_set.end();
 
+		float eff_mosaic = 0.0f;
+		if (!sv.empty()) {
+			if (!layer_mosaic_map.empty()) {
+				auto mit = layer_mosaic_map.find(sv);
+				if (mit != layer_mosaic_map.end() && mit->second > 0.5f)
+					eff_mosaic = mit->second;
+			}
+			if (eff_mosaic <= 0.5f && global_selected_mosaic > 0.5f && !mosaic_set.empty() &&
+			    mosaic_set.find(sv) != mosaic_set.end()) {
+				eff_mosaic = global_selected_mosaic;
+			}
+		}
+
 		float eff_blur = 0.0f;
 		if (!is_blur_exempt && bokeh_eff) {
 			float custom_blur = 0.0f;
@@ -644,7 +704,9 @@ void SceneSplitter::clear_and_render_items(LazyRT &target_slot, uint32_t width, 
 				if (it != layer_blur_map.end())
 					custom_blur = it->second;
 			}
-			eff_blur = (custom_blur > 0.05f) ? custom_blur : fallback_global_blur;
+			// Keep mosaic'd layers crisp against global BG/FG bokeh unless user explicitly added per-layer blur
+			eff_blur = (custom_blur > 0.05f) ? custom_blur
+							 : ((eff_mosaic > 0.5f) ? 0.0f : fallback_global_blur);
 		}
 
 		float eff_exposure = 0.0f;
@@ -655,10 +717,10 @@ void SceneSplitter::clear_and_render_items(LazyRT &target_slot, uint32_t width, 
 		}
 
 		if (eff_blur > 0.05f && bokeh_eff) {
-			render_scene_item_with_bokeh(item, width, height, eff_blur, eff_exposure, bokeh_boost,
-						     quality_tier, bokeh_eff);
-		} else if (std::abs(eff_exposure) > 0.005f && bokeh_eff) {
-			render_scene_item_with_exposure(item, width, height, eff_exposure, bokeh_eff);
+			render_scene_item_with_bokeh(item, width, height, eff_blur, eff_exposure, eff_mosaic,
+						     bokeh_boost, quality_tier, bokeh_eff);
+		} else if ((std::abs(eff_exposure) > 0.005f || eff_mosaic > 0.5f) && bokeh_eff) {
+			render_scene_item_with_exposure(item, width, height, eff_exposure, eff_mosaic, bokeh_eff);
 		} else {
 			render_scene_item(item, width, height);
 		}
@@ -669,10 +731,12 @@ void SceneSplitter::clear_and_render_items(LazyRT &target_slot, uint32_t width, 
 
 bool SceneSplitter::capture_scene_buckets(obs_source_t *filter_context, uint32_t width, uint32_t height,
 					  const FastStringSet &character_set, const FastStringSet &fx_bypass_set,
-					  const FastStringSet &blur_bypass_set, const FastBlurMap &layer_blur_map,
-					  const FastBlurMap &layer_exposure_map, float global_bg_blur,
-					  float global_fg_blur, float bg_bokeh_boost, float fg_bokeh_boost,
-					  int quality_tier, gs_effect_t *bokeh_eff, SceneBucketTextures &out_buckets)
+					  const FastStringSet &blur_bypass_set, const FastStringSet &mosaic_set,
+					  const FastBlurMap &layer_blur_map, const FastBlurMap &layer_exposure_map,
+					  const FastBlurMap &layer_mosaic_map, float global_selected_mosaic,
+					  float global_bg_blur, float global_fg_blur, float bg_bokeh_boost,
+					  float fg_bokeh_boost, int quality_tier, gs_effect_t *bokeh_eff,
+					  SceneBucketTextures &out_buckets)
 {
 	out_buckets = {};
 	if (!filter_context || width == 0 || height == 0)
@@ -717,10 +781,13 @@ bool SceneSplitter::capture_scene_buckets(obs_source_t *filter_context, uint32_t
 
 	if (!bg_items_.empty()) {
 		const bool bg_has_exempt = items_have_any_in_set(bg_items_, blur_bypass_set);
-		const bool bake_bg_blur = bg_has_exempt && has_char && global_bg_blur > 0.05f && bokeh_eff != nullptr;
-		clear_and_render_items(bg_rt_, width, height, bg_items_, scene_resized, blur_bypass_set,
-				       layer_blur_map, layer_exposure_map, bake_bg_blur ? global_bg_blur : 0.0f,
-				       bg_bokeh_boost, quality_tier, bokeh_eff);
+		const bool bg_has_mosaic =
+			items_have_any_mosaic(bg_items_, mosaic_set, layer_mosaic_map, global_selected_mosaic);
+		const bool bake_bg_blur =
+			(bg_has_exempt || bg_has_mosaic) && has_char && global_bg_blur > 0.05f && bokeh_eff != nullptr;
+		clear_and_render_items(bg_rt_, width, height, bg_items_, scene_resized, blur_bypass_set, mosaic_set,
+				       layer_blur_map, layer_exposure_map, layer_mosaic_map, global_selected_mosaic,
+				       bake_bg_blur ? global_bg_blur : 0.0f, bg_bokeh_boost, quality_tier, bokeh_eff);
 		out_buckets.bg = bg_rt_.rt ? gs_texrender_get_texture(bg_rt_.rt) : nullptr;
 		out_buckets.has_bg = (out_buckets.bg != nullptr);
 		out_buckets.bg_blur_handled = bake_bg_blur;
@@ -729,26 +796,28 @@ bool SceneSplitter::capture_scene_buckets(obs_source_t *filter_context, uint32_t
 	if (!bg_bypass_items_.empty()) {
 		const float eff_bg_blur = (has_char && global_bg_blur > 0.05f) ? global_bg_blur : 0.0f;
 		clear_and_render_items(bg_bypass_rt_, width, height, bg_bypass_items_, scene_resized, blur_bypass_set,
-				       layer_blur_map, layer_exposure_map, eff_bg_blur, bg_bokeh_boost, quality_tier,
-				       bokeh_eff);
+				       mosaic_set, layer_blur_map, layer_exposure_map, layer_mosaic_map,
+				       global_selected_mosaic, eff_bg_blur, bg_bokeh_boost, quality_tier, bokeh_eff);
 		out_buckets.bg_bypass = bg_bypass_rt_.rt ? gs_texrender_get_texture(bg_bypass_rt_.rt) : nullptr;
 		out_buckets.has_bg_bypass = (out_buckets.bg_bypass != nullptr);
 	}
 
 	if (!char_items_.empty()) {
-		clear_and_render_items(char_rt_, width, height, char_items_, scene_resized, blur_bypass_set,
-				       layer_blur_map, layer_exposure_map, 0.0f, bg_bokeh_boost, quality_tier,
-				       bokeh_eff);
+		clear_and_render_items(char_rt_, width, height, char_items_, scene_resized, blur_bypass_set, mosaic_set,
+				       layer_blur_map, layer_exposure_map, layer_mosaic_map, global_selected_mosaic,
+				       0.0f, bg_bokeh_boost, quality_tier, bokeh_eff);
 		out_buckets.character = char_rt_.rt ? gs_texrender_get_texture(char_rt_.rt) : nullptr;
 		out_buckets.has_character = (out_buckets.character != nullptr);
 	}
 
 	if (!fg_items_.empty()) {
 		const bool fg_has_exempt = items_have_any_in_set(fg_items_, blur_bypass_set);
-		const bool bake_fg_blur = fg_has_exempt && global_fg_blur > 0.05f && bokeh_eff != nullptr;
-		clear_and_render_items(fg_rt_, width, height, fg_items_, scene_resized, blur_bypass_set,
-				       layer_blur_map, layer_exposure_map, bake_fg_blur ? global_fg_blur : 0.0f,
-				       fg_bokeh_boost, quality_tier, bokeh_eff);
+		const bool fg_has_mosaic =
+			items_have_any_mosaic(fg_items_, mosaic_set, layer_mosaic_map, global_selected_mosaic);
+		const bool bake_fg_blur = (fg_has_exempt || fg_has_mosaic) && global_fg_blur > 0.05f && bokeh_eff != nullptr;
+		clear_and_render_items(fg_rt_, width, height, fg_items_, scene_resized, blur_bypass_set, mosaic_set,
+				       layer_blur_map, layer_exposure_map, layer_mosaic_map, global_selected_mosaic,
+				       bake_fg_blur ? global_fg_blur : 0.0f, fg_bokeh_boost, quality_tier, bokeh_eff);
 		out_buckets.fg = fg_rt_.rt ? gs_texrender_get_texture(fg_rt_.rt) : nullptr;
 		out_buckets.has_fg = (out_buckets.fg != nullptr);
 		out_buckets.fg_blur_handled = bake_fg_blur;
@@ -756,11 +825,11 @@ bool SceneSplitter::capture_scene_buckets(obs_source_t *filter_context, uint32_t
 
 	if (!ui_items_.empty()) {
 		// FX-exempt layers above character skip all color/lighting/warp FX;
-		// if NOT also marked blur-exempt, they can still receive global FG blur or per-layer blur!
+		// if NOT also marked blur-exempt, they can still receive global FG blur, per-layer blur, or per-layer mosaic!
 		const float eff_ui_blur = (global_fg_blur > 0.05f) ? global_fg_blur : 0.0f;
-		clear_and_render_items(ui_rt_, width, height, ui_items_, scene_resized, blur_bypass_set,
-				       layer_blur_map, layer_exposure_map, eff_ui_blur, fg_bokeh_boost, quality_tier,
-				       bokeh_eff);
+		clear_and_render_items(ui_rt_, width, height, ui_items_, scene_resized, blur_bypass_set, mosaic_set,
+				       layer_blur_map, layer_exposure_map, layer_mosaic_map, global_selected_mosaic,
+				       eff_ui_blur, fg_bokeh_boost, quality_tier, bokeh_eff);
 		out_buckets.ui = ui_rt_.rt ? gs_texrender_get_texture(ui_rt_.rt) : nullptr;
 		out_buckets.has_ui = (out_buckets.ui != nullptr);
 	}

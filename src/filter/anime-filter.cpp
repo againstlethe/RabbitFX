@@ -44,11 +44,15 @@ bool compute_is_passthrough(const FxParams &p, bool has_layer_overrides)
 {
 	if (p.ab_compare_enabled || has_layer_overrides)
 		return false;
+	if (is_camera_pose_active(p))
+		return false;
+	if (p.fx_mosaic > 0.5f && p.fx_mosaic_target == 0)
+		return false;
 	if (p.master_strength <= 0.001f)
 		return true;
 
 	auto nz = [](float v) { return std::abs(v) > 0.001f; };
-	if (nz(p.char_exposure) || nz(p.bg_exposure))
+	if (nz(p.char_exposure) || nz(p.bg_exposure) || p.fx_mosaic > 0.5f || nz(p.sharpen_strength))
 		return false;
 
 	if (p.sculpture_enabled &&
@@ -156,8 +160,10 @@ bool on_preset_prop_changed(obs_properties_t *, obs_property_t *, obs_data_t *se
 	next.character_sources = cur.character_sources;
 	next.ui_bypass_sources = cur.ui_bypass_sources;
 	next.blur_bypass_sources = cur.blur_bypass_sources;
+	next.mosaic_sources = cur.mosaic_sources;
 	next.layer_blur_overrides = cur.layer_blur_overrides;
 	next.layer_exposure_overrides = cur.layer_exposure_overrides;
+	next.layer_mosaic_overrides = cur.layer_mosaic_overrides;
 	next.quality_tier = cur.quality_tier;
 	next.ab_compare_enabled = cur.ab_compare_enabled;
 	next.ab_split_pos = cur.ab_split_pos;
@@ -173,10 +179,19 @@ bool on_preset_prop_changed(obs_properties_t *, obs_property_t *, obs_data_t *se
 	next.cam_parallax = cur.cam_parallax;
 	next.cam_dof_rack = cur.cam_dof_rack;
 	next.cam_handheld = cur.cam_handheld;
+	next.cam_motion_mode = cur.cam_motion_mode;
+	next.cam_motion_speed = cur.cam_motion_speed;
+	next.cam_motion_amp = cur.cam_motion_amp;
 	next.cam_transition_style = cur.cam_transition_style;
 	next.cam_transition_dur = cur.cam_transition_dur;
 	next.cam_sync_preset_transition = cur.cam_sync_preset_transition;
 	next.active_camera_shot_id = cur.active_camera_shot_id;
+	next.cam_beat_enabled = cur.cam_beat_enabled;
+	next.cam_beat_audio_source = cur.cam_beat_audio_source;
+	next.cam_beat_group_size = cur.cam_beat_group_size;
+	next.cam_beat_switch_groups = cur.cam_beat_switch_groups;
+	next.cam_beat_sensitivity = cur.cam_beat_sensitivity;
+	next.cam_beat_order = cur.cam_beat_order;
 	save_to_obs_data(next, settings);
 	return false;
 }
@@ -231,6 +246,8 @@ AnimeFilter::AnimeFilter(obs_data_t *settings, obs_source_t *context) : context_
 
 AnimeFilter::~AnimeFilter()
 {
+	beat_detector_.detach();
+
 	{
 		std::lock_guard<std::mutex> lock(g_registry_mutex);
 		g_instances.erase(std::remove(g_instances.begin(), g_instances.end(), this), g_instances.end());
@@ -252,16 +269,234 @@ void AnimeFilter::sync_from_settings(obs_data_t *settings)
 	morph_target_ = loaded;
 	morph_progress_ = 1.0f;
 	morph_duration_ = 0.0f;
-	cam_from_ = {loaded.cam_pan_x, loaded.cam_pan_y, loaded.cam_zoom, loaded.cam_roll_deg,
-		     loaded.cam_parallax, loaded.cam_dof_rack, loaded.cam_handheld};
+	cam_from_ = {loaded.cam_pan_x,    loaded.cam_pan_y,      loaded.cam_zoom,         loaded.cam_roll_deg,
+		     loaded.cam_parallax, loaded.cam_dof_rack,   loaded.cam_handheld,     loaded.cam_motion_mode,
+		     loaded.cam_motion_speed, loaded.cam_motion_amp};
 	cam_target_ = cam_from_;
 	cam_anim_t_ = 1.0f;
 	cam_anim_dur_ = 0.0f;
+	cam_motion_phase_ = 0.0f;
+	cam_motion_elapsed_ = 0.0f;
+	cam_out_cont_px_ = 0.0f;
+	cam_out_cont_py_ = 0.0f;
+	cam_out_cont_zm_ = 0.0f;
+	cam_out_cont_rl_ = 0.0f;
 	preset_trans_t_ = 1.0f;
 	preset_trans_dur_ = 0.0f;
 	live_trans_fx_ = {};
 	++params_revision_;
+	beat_config_dirty_.store(true, std::memory_order_release);
 }
+
+namespace {
+
+float wrap_angle_180(float deg)
+{
+	float r = std::fmod(deg + 180.0f, 360.0f);
+	if (r < 0.0f)
+		r += 360.0f;
+	return r - 180.0f;
+}
+
+} // namespace
+
+void AnimeFilter::sync_beat_detector_if_dirty()
+{
+	if (!beat_config_dirty_.exchange(false, std::memory_order_acq_rel))
+		return;
+
+	bool enabled = false;
+	std::string channel;
+	int group_size = 4;
+	int switch_groups = 2;
+	float sens = 0.55f;
+	{
+		std::lock_guard<std::mutex> lock(params_mutex_);
+		enabled = morph_target_.cam_enabled && morph_target_.cam_beat_enabled;
+		channel = morph_target_.cam_beat_audio_source;
+		group_size = morph_target_.cam_beat_group_size;
+		switch_groups = morph_target_.cam_beat_switch_groups;
+		sens = morph_target_.cam_beat_sensitivity;
+	}
+	beat_detector_.configure(enabled, channel, group_size, switch_groups, sens);
+}
+
+bool AnimeFilter::pick_next_beat_shot(const std::string &current_id, int order_mode, CameraShot &out_shot)
+{
+	const auto shots = PresetManager::instance().camera_shots_copy();
+	if (shots.size() < 2)
+		return false;
+
+	int cur_idx = -1;
+	for (size_t i = 0; i < shots.size(); ++i) {
+		if (shots[i].id == current_id) {
+			cur_idx = static_cast<int>(i);
+			break;
+		}
+	}
+
+	const int n = static_cast<int>(shots.size());
+	int next_idx = 0;
+	switch (std::clamp(order_mode, 0, 2)) {
+	case 1: {
+		// Smart Shuffle: avoid immediate repeat and prefer shots not yet visited in this cycle
+		std::vector<int> candidates;
+		candidates.reserve(n);
+		for (int i = 0; i < n; ++i) {
+			if (i == cur_idx)
+				continue;
+			if (std::find(beat_recent_ids_.begin(), beat_recent_ids_.end(), shots[i].id) ==
+			    beat_recent_ids_.end()) {
+				candidates.push_back(i);
+			}
+		}
+		if (candidates.empty()) {
+			beat_recent_ids_.clear();
+			for (int i = 0; i < n; ++i) {
+				if (i != cur_idx)
+					candidates.push_back(i);
+			}
+		}
+		std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
+		next_idx = candidates[dist(beat_rng_)];
+		beat_recent_ids_.push_back(shots[next_idx].id);
+		if (static_cast<int>(beat_recent_ids_.size()) >= n) {
+			beat_recent_ids_.erase(beat_recent_ids_.begin());
+		}
+		break;
+	}
+	case 2: {
+		// Ping-Pong: 0 -> 1 -> ... -> N-1 -> N-2 -> ... -> 0
+		if (cur_idx < 0) {
+			beat_pingpong_dir_ = 1;
+			next_idx = 0;
+		} else {
+			int cand = cur_idx + (beat_pingpong_dir_ >= 0 ? 1 : -1);
+			if (cand >= n) {
+				beat_pingpong_dir_ = -1;
+				cand = std::max(0, n - 2);
+			} else if (cand < 0) {
+				beat_pingpong_dir_ = 1;
+				cand = std::min(n - 1, 1);
+			}
+			next_idx = cand;
+		}
+		break;
+	}
+	case 0:
+	default:
+		// Sequential cycle: #1 -> #2 -> ... -> #N -> #1
+		next_idx = (cur_idx < 0) ? 0 : ((cur_idx + 1) % n);
+		break;
+	}
+
+	out_shot = shots[static_cast<size_t>(next_idx)];
+	return true;
+}
+
+void AnimeFilter::start_camera_shot_locked(const CameraShot &shot, float duration_override)
+{
+	const int prev_mode = current_params_.cam_motion_mode;
+	cam_out_cont_px_ = live_trans_fx_.cont_pan_x;
+	cam_out_cont_py_ = live_trans_fx_.cont_pan_y;
+	cam_out_cont_zm_ = live_trans_fx_.cont_zoom_add;
+	cam_out_cont_rl_ = wrap_angle_180(live_trans_fx_.cont_roll_deg);
+
+	cam_from_ = {current_params_.cam_pan_x,     current_params_.cam_pan_y,        current_params_.cam_zoom,
+		     current_params_.cam_roll_deg,  current_params_.cam_parallax,     current_params_.cam_dof_rack,
+		     current_params_.cam_handheld,  prev_mode,                        current_params_.cam_motion_speed,
+		     current_params_.cam_motion_amp};
+	cam_target_ = {std::clamp(shot.pan_x, -0.45f, 0.45f),
+		       std::clamp(shot.pan_y, -0.45f, 0.45f),
+		       std::clamp(shot.zoom, 0.85f, 2.40f),
+		       std::clamp(shot.roll_deg, -15.0f, 15.0f),
+		       std::clamp(shot.parallax, 0.0f, 1.60f),
+		       std::clamp(shot.dof_rack, -8.0f, 24.0f),
+		       std::clamp(shot.handheld, 0.0f, 1.0f),
+		       std::clamp(shot.motion_mode, 0, 7),
+		       std::clamp(shot.motion_speed, -2.0f, 2.0f),
+		       std::clamp(shot.motion_amp, 0.0f, 1.50f)};
+
+	const float base_dur = (duration_override > 0.05f) ? duration_override : morph_target_.cam_transition_dur;
+	cam_anim_dur_ = std::clamp(base_dur, 0.15f, 3.50f);
+	cam_anim_style_ = std::clamp(morph_target_.cam_transition_style, 0, 5);
+	cam_anim_t_ = 0.0f;
+
+	if (cam_target_.motion_mode != prev_mode ||
+	    cam_target_.motion_mode == static_cast<int>(CamMotionMode::CinemaPush)) {
+		cam_motion_phase_ = 0.0f;
+		cam_motion_elapsed_ = 0.0f;
+	}
+
+	morph_target_.cam_enabled = true;
+	morph_target_.cam_pan_x = cam_target_.pan_x;
+	morph_target_.cam_pan_y = cam_target_.pan_y;
+	morph_target_.cam_zoom = cam_target_.zoom;
+	morph_target_.cam_roll_deg = cam_target_.roll_deg;
+	morph_target_.cam_parallax = cam_target_.parallax;
+	morph_target_.cam_dof_rack = cam_target_.dof_rack;
+	morph_target_.cam_handheld = cam_target_.handheld;
+	morph_target_.cam_motion_mode = cam_target_.motion_mode;
+	morph_target_.cam_motion_speed = cam_target_.motion_speed;
+	morph_target_.cam_motion_amp = cam_target_.motion_amp;
+	morph_target_.active_camera_shot_id = shot.id;
+	current_params_.cam_enabled = true;
+	current_params_.cam_motion_mode = cam_target_.motion_mode;
+	current_params_.cam_motion_speed = cam_target_.motion_speed;
+	current_params_.cam_motion_amp = cam_target_.motion_amp;
+	current_params_.active_camera_shot_id = shot.id;
+	++params_revision_;
+}
+
+namespace {
+
+void eval_continuous_motion(int mode, float phase, float elapsed, float speed, float amp, float &px, float &py,
+			    float &zm, float &rl, bool &steady_spin)
+{
+	px = 0.0f;
+	py = 0.0f;
+	zm = 0.0f;
+	rl = 0.0f;
+	steady_spin = false;
+
+	constexpr float kPiL = 3.14159265358979323846f;
+	const float a = std::clamp(amp, 0.0f, 1.50f);
+	switch (static_cast<CamMotionMode>(std::clamp(mode, 0, 7))) {
+	case CamMotionMode::PanHorizontal:
+		px = std::sin(phase) * a * 0.14f;
+		break;
+	case CamMotionMode::PanVertical:
+		py = std::sin(phase) * a * 0.11f;
+		break;
+	case CamMotionMode::ZoomBreathe:
+		zm = std::sin(phase) * a * 0.22f;
+		break;
+	case CamMotionMode::OrbitDrift:
+		px = std::sin(phase) * a * 0.11f;
+		py = (0.5f - 0.5f * std::cos(phase)) * a * 0.07f - a * 0.035f;
+		rl = std::sin(phase) * a * 1.8f;
+		break;
+	case CamMotionMode::PendulumRoll:
+		rl = std::sin(phase) * a * 10.0f;
+		break;
+	case CamMotionMode::ContinuousSpin:
+		rl = phase * (180.0f / kPiL);
+		steady_spin = true;
+		break;
+	case CamMotionMode::CinemaPush: {
+		const float rate = std::max(std::abs(speed), 0.08f) * 0.28f;
+		const float u = 1.0f - std::exp(-std::max(elapsed, 0.0f) * rate);
+		zm = u * a * 0.36f;
+		px = ((speed >= 0.0f) ? 1.0f : -1.0f) * u * a * 0.055f;
+		break;
+	}
+	case CamMotionMode::Static:
+	default:
+		break;
+	}
+}
+
+} // namespace
 
 void AnimeFilter::update(obs_data_t *settings)
 {
@@ -274,6 +509,41 @@ void AnimeFilter::video_tick(float seconds)
 	elapsed_sec_ += seconds;
 	if (elapsed_sec_ > 36000.0f)
 		elapsed_sec_ -= 36000.0f;
+
+	// Sync OBS audio beat detector attachment & consume beat-group camera switch triggers (outside params_mutex_)
+	sync_beat_detector_if_dirty();
+	beat_detector_.tick(seconds);
+
+	float beat_bpm = 0.0f;
+	if (beat_detector_.consume_switch_trigger(beat_bpm)) {
+		std::string cur_shot_id;
+		int order_mode = 0;
+		int gs = 4;
+		int sg = 2;
+		float cfg_dur = 0.95f;
+		bool can_cut = false;
+		{
+			std::lock_guard<std::mutex> lock(params_mutex_);
+			can_cut = morph_target_.cam_enabled && morph_target_.cam_beat_enabled;
+			cur_shot_id = morph_target_.active_camera_shot_id;
+			order_mode = morph_target_.cam_beat_order;
+			gs = morph_target_.cam_beat_group_size;
+			sg = morph_target_.cam_beat_switch_groups;
+			cfg_dur = morph_target_.cam_transition_dur;
+		}
+		if (can_cut) {
+			CameraShot next_shot{};
+			if (pick_next_beat_shot(cur_shot_id, order_mode, next_shot)) {
+				float eff_dur = cfg_dur;
+				if (beat_bpm >= 50.0f) {
+					const float cut_period = (60.0f / beat_bpm) * static_cast<float>(std::max(1, gs * sg));
+					eff_dur = std::min(cfg_dur, std::max(0.22f, cut_period * 0.82f));
+				}
+				std::lock_guard<std::mutex> lock(params_mutex_);
+				start_camera_shot_locked(next_shot, eff_dur);
+			}
+		}
+	}
 
 	std::lock_guard<std::mutex> lock(params_mutex_);
 	bool any_change = false;
@@ -423,6 +693,46 @@ void AnimeFilter::video_tick(float seconds)
 		any_change = true;
 	}
 
+	// 4. Per-shot continuous camera motion (integrated phase -> zero jump when editing speed or cutting shots!)
+	if (current_params_.cam_enabled) {
+		const int eff_mode = std::clamp(current_params_.cam_motion_mode, 0, 7);
+		const float eff_speed = std::clamp(current_params_.cam_motion_speed, -2.0f, 2.0f);
+		const float eff_amp = std::clamp(current_params_.cam_motion_amp, 0.0f, 1.50f);
+
+		float in_px = 0.0f, in_py = 0.0f, in_zm = 0.0f, in_rl = 0.0f;
+		bool in_spin = false;
+		if (eff_mode != 0) {
+			constexpr float kTwoPi = 6.28318530717958647692f;
+			cam_motion_phase_ += seconds * eff_speed * 1.15f;
+			if (eff_mode != static_cast<int>(CamMotionMode::CinemaPush)) {
+				cam_motion_phase_ = std::fmod(cam_motion_phase_, kTwoPi);
+				if (cam_motion_phase_ < 0.0f)
+					cam_motion_phase_ += kTwoPi;
+			}
+			cam_motion_elapsed_ += seconds;
+			eval_continuous_motion(eff_mode, cam_motion_phase_, cam_motion_elapsed_, eff_speed, eff_amp,
+					       in_px, in_py, in_zm, in_rl, in_spin);
+			any_change = true;
+		}
+
+		if (cam_anim_running) {
+			const float sb = std::clamp(eval_camera_curve(cam_anim_t_, 0), 0.0f, 1.0f);
+			fx.cont_pan_x = cam_out_cont_px_ * (1.0f - sb) + in_px * sb;
+			fx.cont_pan_y = cam_out_cont_py_ * (1.0f - sb) + in_py * sb;
+			fx.cont_zoom_add = cam_out_cont_zm_ * (1.0f - sb) + in_zm * sb;
+			fx.cont_roll_deg = cam_out_cont_rl_ * (1.0f - sb) + in_rl * sb;
+			fx.steady_spin_overscan =
+				in_spin || (cam_from_.motion_mode == static_cast<int>(CamMotionMode::ContinuousSpin) &&
+					    cam_anim_t_ < 0.85f);
+		} else if (eff_mode != 0) {
+			fx.cont_pan_x = in_px;
+			fx.cont_pan_y = in_py;
+			fx.cont_zoom_add = in_zm;
+			fx.cont_roll_deg = in_rl;
+			fx.steady_spin_overscan = in_spin;
+		}
+	}
+
 	if (any_change || live_trans_fx_.active()) {
 		live_trans_fx_ = fx;
 		++params_revision_;
@@ -464,6 +774,12 @@ void AnimeFilter::refresh_render_caches_if_needed()
 		for (auto &s : split_source_list(cached_blur_bypass_str_))
 			cached_blur_bypass_set_.insert(std::move(s));
 	}
+	if (cached_mosaic_str_ != render_params_.mosaic_sources) {
+		cached_mosaic_str_ = render_params_.mosaic_sources;
+		cached_mosaic_set_.clear();
+		for (auto &s : split_source_list(cached_mosaic_str_))
+			cached_mosaic_set_.insert(std::move(s));
+	}
 	if (cached_blur_str_ != render_params_.layer_blur_overrides) {
 		cached_blur_str_ = render_params_.layer_blur_overrides;
 		cached_blur_map_.clear();
@@ -476,8 +792,17 @@ void AnimeFilter::refresh_render_caches_if_needed()
 		for (auto &kv : parse_layer_exposure_map(cached_exposure_str_))
 			cached_exposure_map_.emplace(kv.first, kv.second);
 	}
-	cached_is_passthrough_ =
-		compute_is_passthrough(render_params_, !cached_blur_map_.empty() || !cached_exposure_map_.empty());
+	if (cached_layer_mosaic_str_ != render_params_.layer_mosaic_overrides) {
+		cached_layer_mosaic_str_ = render_params_.layer_mosaic_overrides;
+		cached_layer_mosaic_map_.clear();
+		for (auto &kv : parse_layer_mosaic_map(cached_layer_mosaic_str_))
+			cached_layer_mosaic_map_.emplace(kv.first, kv.second);
+	}
+	const bool has_selected_mosaic =
+		(render_params_.fx_mosaic > 0.5f && render_params_.fx_mosaic_target == 3 && !cached_mosaic_set_.empty());
+	cached_is_passthrough_ = compute_is_passthrough(
+		render_params_, !cached_blur_map_.empty() || !cached_exposure_map_.empty() ||
+					!cached_layer_mosaic_map_.empty() || has_selected_mosaic);
 }
 
 void AnimeFilter::video_render(gs_effect_t *effect)
@@ -527,11 +852,12 @@ void AnimeFilter::video_render(gs_effect_t *effect)
 	const float global_fg_blur =
 		std::clamp((p.depth_enabled ? p.fg_blur_radius : 0.0f) + render_trans_fx_.extra_dof_px * 0.65f, 0.0f,
 			   36.0f);
-	bool split_ok = splitter_.capture_scene_buckets(context_, cx, cy, cached_char_set_, cached_ui_set_,
-							cached_blur_bypass_set_, cached_blur_map_,
-							cached_exposure_map_, global_bg_blur, global_fg_blur,
-							p.bg_bokeh_boost, p.fg_bokeh_boost, p.quality_tier,
-							graph_.bokeh_effect(), buckets);
+	const float global_selected_mosaic = (p.fx_mosaic_target == 3 && p.fx_mosaic > 0.5f) ? p.fx_mosaic : 0.0f;
+	bool split_ok = splitter_.capture_scene_buckets(
+		context_, cx, cy, cached_char_set_, cached_ui_set_, cached_blur_bypass_set_, cached_mosaic_set_,
+		cached_blur_map_, cached_exposure_map_, cached_layer_mosaic_map_, global_selected_mosaic,
+		global_bg_blur, global_fg_blur, p.bg_bokeh_boost, p.fg_bokeh_boost, p.quality_tier,
+		graph_.bokeh_effect(), buckets);
 	if (!split_ok) {
 		if (!splitter_.capture_single_source(context_, cx, cy, buckets)) {
 			obs_source_skip_video_filter(context_);
@@ -694,9 +1020,10 @@ bool AnimeFilter::apply_params_to_instance(void *handle, const FxParams &params,
 				f->morph_duration_ = params.morph_duration;
 				f->morph_progress_ = 0.0f;
 				if (f->cam_anim_t_ >= 1.0f) {
-					f->cam_from_ = {params.cam_pan_x, params.cam_pan_y, params.cam_zoom,
-							params.cam_roll_deg, params.cam_parallax, params.cam_dof_rack,
-							params.cam_handheld};
+					f->cam_from_ = {params.cam_pan_x,     params.cam_pan_y,      params.cam_zoom,
+							params.cam_roll_deg,  params.cam_parallax,   params.cam_dof_rack,
+							params.cam_handheld,  params.cam_motion_mode,
+							params.cam_motion_speed, params.cam_motion_amp};
 					f->cam_target_ = f->cam_from_;
 				} else {
 					// Keep active camera shot animation target intact during simultaneous lighting morph
@@ -708,20 +1035,30 @@ bool AnimeFilter::apply_params_to_instance(void *handle, const FxParams &params,
 					f->morph_target_.cam_parallax = f->cam_target_.parallax;
 					f->morph_target_.cam_dof_rack = f->cam_target_.dof_rack;
 					f->morph_target_.cam_handheld = f->cam_target_.handheld;
+					f->morph_target_.cam_motion_mode = f->cam_target_.motion_mode;
+					f->morph_target_.cam_motion_speed = f->cam_target_.motion_speed;
+					f->morph_target_.cam_motion_amp = f->cam_target_.motion_amp;
 				}
 			} else {
+				const int prev_motion_mode = f->current_params_.cam_motion_mode;
 				f->current_params_ = params;
 				f->morph_from_ = params;
 				f->morph_target_ = params;
 				f->morph_progress_ = 1.0f;
 				f->morph_duration_ = 0.0f;
-				f->cam_from_ = {params.cam_pan_x, params.cam_pan_y, params.cam_zoom,
-						params.cam_roll_deg, params.cam_parallax, params.cam_dof_rack,
-						params.cam_handheld};
+				f->cam_from_ = {params.cam_pan_x,     params.cam_pan_y,      params.cam_zoom,
+						params.cam_roll_deg,  params.cam_parallax,   params.cam_dof_rack,
+						params.cam_handheld,  params.cam_motion_mode,
+						params.cam_motion_speed, params.cam_motion_amp};
 				f->cam_target_ = f->cam_from_;
 				f->cam_anim_t_ = 1.0f;
 				f->cam_anim_dur_ = 0.0f;
+				if (params.cam_motion_mode != prev_motion_mode) {
+					f->cam_motion_phase_ = 0.0f;
+					f->cam_motion_elapsed_ = 0.0f;
+				}
 			}
+			f->beat_config_dirty_.store(true, std::memory_order_release);
 			++f->params_revision_;
 		}
 	}
@@ -828,34 +1165,8 @@ bool AnimeFilter::apply_camera_shot(void *handle, const CameraShot &shot, bool p
 		ctx = f->context_;
 		{
 			std::lock_guard<std::mutex> plock(f->params_mutex_);
-			f->cam_from_ = {f->current_params_.cam_pan_x, f->current_params_.cam_pan_y,
-					f->current_params_.cam_zoom, f->current_params_.cam_roll_deg,
-					f->current_params_.cam_parallax, f->current_params_.cam_dof_rack,
-					f->current_params_.cam_handheld};
-			f->cam_target_ = {std::clamp(shot.pan_x, -0.45f, 0.45f),
-					  std::clamp(shot.pan_y, -0.45f, 0.45f),
-					  std::clamp(shot.zoom, 0.85f, 2.40f),
-					  std::clamp(shot.roll_deg, -15.0f, 15.0f),
-					  std::clamp(shot.parallax, 0.0f, 1.60f),
-					  std::clamp(shot.dof_rack, -8.0f, 24.0f),
-					  std::clamp(shot.handheld, 0.0f, 1.0f)};
-			f->cam_anim_dur_ = std::clamp(f->morph_target_.cam_transition_dur, 0.15f, 3.50f);
-			f->cam_anim_style_ = std::clamp(f->morph_target_.cam_transition_style, 0, 5);
-			f->cam_anim_t_ = 0.0f;
-
-			f->morph_target_.cam_enabled = true;
-			f->morph_target_.cam_pan_x = f->cam_target_.pan_x;
-			f->morph_target_.cam_pan_y = f->cam_target_.pan_y;
-			f->morph_target_.cam_zoom = f->cam_target_.zoom;
-			f->morph_target_.cam_roll_deg = f->cam_target_.roll_deg;
-			f->morph_target_.cam_parallax = f->cam_target_.parallax;
-			f->morph_target_.cam_dof_rack = f->cam_target_.dof_rack;
-			f->morph_target_.cam_handheld = f->cam_target_.handheld;
-			f->morph_target_.active_camera_shot_id = shot.id;
-			f->current_params_.cam_enabled = true;
-			f->current_params_.active_camera_shot_id = shot.id;
+			f->start_camera_shot_locked(shot, -1.0f);
 			persist_snapshot = f->morph_target_;
-			++f->params_revision_;
 		}
 	}
 
@@ -865,6 +1176,61 @@ bool AnimeFilter::apply_camera_shot(void *handle, const CameraShot &shot, bool p
 			save_to_obs_data(persist_snapshot, s);
 			obs_data_release(s);
 		}
+	}
+	return true;
+}
+
+bool AnimeFilter::trigger_next_beat_shot(void *handle)
+{
+	obs_source_t *ctx = nullptr;
+	FxParams persist_snapshot{};
+	{
+		std::lock_guard<std::mutex> lock(g_registry_mutex);
+		auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+		if (it == g_instances.end())
+			return false;
+
+		AnimeFilter *f = *it;
+		ctx = f->context_;
+		std::string cur_id;
+		int order_mode = 0;
+		{
+			std::lock_guard<std::mutex> plock(f->params_mutex_);
+			cur_id = f->morph_target_.active_camera_shot_id;
+			order_mode = f->morph_target_.cam_beat_order;
+		}
+		CameraShot next_shot{};
+		if (!f->pick_next_beat_shot(cur_id, order_mode, next_shot))
+			return false;
+		{
+			std::lock_guard<std::mutex> plock(f->params_mutex_);
+			f->start_camera_shot_locked(next_shot, -1.0f);
+			persist_snapshot = f->morph_target_;
+		}
+	}
+
+	if (ctx) {
+		obs_data_t *s = obs_source_get_settings(ctx);
+		if (s) {
+			save_to_obs_data(persist_snapshot, s);
+			obs_data_release(s);
+		}
+	}
+	return true;
+}
+
+bool AnimeFilter::get_instance_beat_telemetry(void *handle, BeatTelemetry &out_tel, std::string &out_active_shot_id)
+{
+	std::lock_guard<std::mutex> lock(g_registry_mutex);
+	auto it = std::find(g_instances.begin(), g_instances.end(), static_cast<AnimeFilter *>(handle));
+	if (it == g_instances.end())
+		return false;
+
+	AnimeFilter *f = *it;
+	out_tel = f->beat_detector_.telemetry();
+	{
+		std::lock_guard<std::mutex> plock(f->params_mutex_);
+		out_active_shot_id = f->morph_target_.active_camera_shot_id;
 	}
 	return true;
 }
@@ -1007,6 +1373,11 @@ void *AnimeFilter::attach_filter_to_scene(obs_source_t *scene_src, const FxParam
 		init.cam_transition_style = seed_params->cam_transition_style;
 		init.cam_transition_dur = seed_params->cam_transition_dur;
 		init.cam_sync_preset_transition = seed_params->cam_sync_preset_transition;
+		init.cam_beat_audio_source = seed_params->cam_beat_audio_source;
+		init.cam_beat_group_size = seed_params->cam_beat_group_size;
+		init.cam_beat_switch_groups = seed_params->cam_beat_switch_groups;
+		init.cam_beat_sensitivity = seed_params->cam_beat_sensitivity;
+		init.cam_beat_order = seed_params->cam_beat_order;
 
 		// Auto-carry matching character & bypass source names that also exist in the target scene
 		if (obs_scene_t *scene = obs_scene_from_source(scene_src)) {
@@ -1035,6 +1406,7 @@ void *AnimeFilter::attach_filter_to_scene(obs_source_t *scene_src, const FxParam
 			init.character_sources = intersect_list(seed_params->character_sources);
 			init.ui_bypass_sources = intersect_list(seed_params->ui_bypass_sources);
 			init.blur_bypass_sources = intersect_list(seed_params->blur_bypass_sources);
+			init.mosaic_sources = intersect_list(seed_params->mosaic_sources);
 		}
 	}
 

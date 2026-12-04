@@ -81,6 +81,7 @@ uniform float  vignette_softness;
 uniform float3 vignette_color;
 uniform float  grain_strength;
 uniform float  grain_size;
+uniform float  sharpen_strength;
 
 // Cinema Color Engineering
 uniform float  exposure_ev;
@@ -118,6 +119,7 @@ uniform float  fx_scanlines;
 uniform float  fx_glitch;
 uniform float  fx_signal_wave;
 uniform float  fx_flicker;
+uniform float  fx_mosaic_px;
 
 sampler_state linearClamp {
 	Filter   = Linear;
@@ -261,6 +263,41 @@ float4 sample_scene_motion_and_ca(float2 uv, float eff_ca, float extra_x_split)
 		w_sum += w;
 	}
 	return acc / max(w_sum, 1e-4);
+}
+
+float2 quantize_mosaic_uv(float2 uv, float block_px)
+{
+	if (block_px <= 0.5) {
+		return uv;
+	}
+	float2 cell = max(block_px * texel_size, texel_size);
+	return clamp((floor(uv / cell) + 0.5) * cell, 0.0, 1.0);
+}
+
+// AMD FidelityFX CAS (Contrast-Adaptive Sharpening) in perceptual sqrt-linear space:
+// Crisp Live2D/3D anime eyes, hair & lineart with ZERO ugly white/black ringing halos!
+float3 apply_cas_sharpen(float3 c_lin, float2 uv, float strength)
+{
+	if (strength <= 0.001) {
+		return c_lin;
+	}
+	float3 c = sqrt(max(c_lin, 0.0));
+	float3 n = sqrt(max(image.Sample(linearClamp, clamp(uv + float2(0.0, -texel_size.y), 0.0, 1.0)).rgb, 0.0));
+	float3 s = sqrt(max(image.Sample(linearClamp, clamp(uv + float2(0.0,  texel_size.y), 0.0, 1.0)).rgb, 0.0));
+	float3 w = sqrt(max(image.Sample(linearClamp, clamp(uv + float2(-texel_size.x, 0.0), 0.0, 1.0)).rgb, 0.0));
+	float3 e = sqrt(max(image.Sample(linearClamp, clamp(uv + float2( texel_size.x, 0.0), 0.0, 1.0)).rgb, 0.0));
+
+	float3 mn = min(c, min(min(n, s), min(w, e)));
+	float3 mx = max(c, max(max(n, s), max(w, e)));
+
+	float3 amp = sqrt(saturate(min(mn, max(1.0 - mx, 0.0)) / max(mx, 1e-4)));
+	float peak = -1.0 / lerp(8.0, 5.0, saturate(strength));
+	float3 wt = amp * peak * min(strength, 1.5);
+	float3 res = (c + (n + s + w + e) * wt) / max(1.0 + 4.0 * wt, 0.25);
+
+	float margin = 0.035 * saturate(strength);
+	res = clamp(res, max(mn - margin, 0.0), mx + margin);
+	return res * res;
 }
 
 float3 blend_soft_light(float3 base, float3 blend)
@@ -700,7 +737,8 @@ float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, floa
 	float3 final_rgb = out_srgb;
 	float final_a = alpha_out;
 	if (need_orig > 0.5) {
-		float4 orig = orig_srgb.Sample(linearClamp, uv_orig);
+		float2 orig_uv = (fx_mosaic_px > 0.5 && ab_enabled <= 0.5) ? uv_clamped : uv_orig;
+		float4 orig = orig_srgb.Sample(linearClamp, orig_uv);
 		float orig_a = saturate(orig.a);
 		float3 orig_straight = orig_a > 1e-4 ? saturate(orig.rgb / orig_a) : float3(0.0, 0.0, 0.0);
 		final_rgb = lerp(orig_straight, out_srgb, saturate(master_strength));
@@ -750,14 +788,19 @@ float4 finish_grade_and_output(float3 col, float alpha_out, float2 uv_orig, floa
 // =============================================================================
 float4 PSFinalUberGrade(VertData v_in) : TARGET
 {
-	float2 uv = v_in.uv;
+	float2 uv_orig = v_in.uv;
+	float2 uv = quantize_mosaic_uv(uv_orig, fx_mosaic_px);
 	float eff_ca = ca_strength + trans_ca_boost;
 	float4 base_s = sample_scene_motion_and_ca(uv, eff_ca, 0.0);
 	float3 col = max(base_s.rgb, 0.0);
 	float alpha_out = saturate(base_s.a);
 
+	if (sharpen_strength > 0.001 && fx_mosaic_px <= 0.5) {
+		col = apply_cas_sharpen(col, uv, sharpen_strength);
+	}
+
 	col = apply_glow_and_atmosphere(col, uv);
-	return finish_grade_and_output(col, alpha_out, uv, uv, uv, 1.0, 1.0, 0.0, 0.0);
+	return finish_grade_and_output(col, alpha_out, uv_orig, uv_orig, uv, 1.0, 1.0, 0.0, 0.0);
 }
 
 // =============================================================================
@@ -853,12 +896,16 @@ float4 PSLensAndGrade(VertData v_in) : TARGET
 		oob_fade = b.x * b.y;
 	}
 
-	float2 uv_clamped = clamp(uv, 0.0, 1.0);
+	float2 uv_clamped = quantize_mosaic_uv(clamp(uv, 0.0, 1.0), fx_mosaic_px);
 	float extra_ca = (fx_enabled > 0.5) ? (abs(fx_fisheye) * 0.35 + fx_signal_wave * 0.18) : 0.0;
 	float eff_ca = ca_strength + extra_ca + trans_ca_boost;
 	float4 base_s = sample_scene_motion_and_ca(uv_clamped, eff_ca, glitch_split);
 	float3 col = max(base_s.rgb, 0.0);
 	float alpha_out = saturate(base_s.a);
+
+	if (sharpen_strength > 0.001 && fx_mosaic_px <= 0.5) {
+		col = apply_cas_sharpen(col, uv_clamped, sharpen_strength);
+	}
 
 	return finish_grade_and_output(col, alpha_out, uv_orig, uv, uv_clamped, bezel_mask, oob_fade, glitch_flash, signal_snow);
 }

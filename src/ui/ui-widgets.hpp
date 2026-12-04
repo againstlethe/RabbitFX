@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "../filter/beat-detector.hpp"
 #include "../filter/fx-params.hpp"
 
 #include <QAbstractButton>
@@ -278,6 +279,25 @@ private:
 	QString id_;
 	bool selected_ = false;
 	bool hovered_ = false;
+};
+
+// =============================================================================
+// BeatMonitorWidget: Live Audio Level Meter + Glowing Beat Group LEDs + BPM HUD
+// =============================================================================
+class BeatMonitorWidget : public QWidget {
+	Q_OBJECT
+public:
+	explicit BeatMonitorWidget(QWidget *parent = nullptr);
+	QSize sizeHint() const override { return QSize(260, 46); }
+	QSize minimumSizeHint() const override { return QSize(160, 46); }
+
+	void setTelemetry(const BeatTelemetry &tel);
+
+protected:
+	void paintEvent(QPaintEvent *event) override;
+
+private:
+	BeatTelemetry tel_{};
 };
 
 } // namespace ovfx

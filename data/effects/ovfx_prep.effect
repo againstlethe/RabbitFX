@@ -10,6 +10,12 @@ uniform texture2d layer_fg;
 uniform float2 uv_offset;
 uniform float  uv_scale;
 uniform float  xfade_alpha;
+uniform float4 cam_bg_m;
+uniform float2 cam_bg_t;
+uniform float4 cam_ch_m;
+uniform float2 cam_ch_t;
+uniform float4 cam_fg_m;
+uniform float2 cam_fg_t;
 
 sampler_state linearClamp {
 	Filter   = Linear;
@@ -104,12 +110,39 @@ float4 rescue_opaque_srgb(float4 s)
 	return float4(saturate(s.rgb), a);
 }
 
-// Composite straight/premultiplied sRGB layers unmodified (used for A/B Original reference)
+float2 xform_cam_prep(float2 uv, float4 m, float2 t)
+{
+	float2 d = uv - 0.5;
+	return float2(dot(d, m.xy), dot(d, m.zw)) + 0.5 + t;
+}
+
+float oob_mask_prep(float2 uv)
+{
+	float2 e = smoothstep(-0.001, 0.0015, uv) * smoothstep(-0.001, 0.0015, 1.0 - uv);
+	return e.x * e.y;
+}
+
+float4 sample_cam_srgb_safe(texture2d tex, float2 uv, float4 m, float2 t, bool use_oob)
+{
+	float2 u = xform_cam_prep(uv, m, t);
+	float mask = 1.0;
+	if (use_oob) {
+		mask = oob_mask_prep(u);
+		if (mask <= 1e-4) {
+			return float4(0.0, 0.0, 0.0, 0.0);
+		}
+	}
+	float4 s = rescue_opaque_srgb(tex.Sample(linearClamp, clamp(u, 0.0, 1.0)));
+	return s * mask;
+}
+
+// Composite straight/premultiplied sRGB layers using the exact 2.5D camera pose
+// (prevents double-exposure ghosting when master_strength < 1.0 or during A/B Compare!)
 float4 PSCompositeOriginal(VertData v_in) : TARGET
 {
-	float4 bg = rescue_opaque_srgb(layer_bg.Sample(linearClamp, v_in.uv));
-	float4 ch = rescue_opaque_srgb(layer_char.Sample(linearClamp, v_in.uv));
-	float4 fg = rescue_opaque_srgb(layer_fg.Sample(linearClamp, v_in.uv));
+	float4 bg = sample_cam_srgb_safe(layer_bg,   v_in.uv, cam_bg_m, cam_bg_t, false);
+	float4 ch = sample_cam_srgb_safe(layer_char, v_in.uv, cam_ch_m, cam_ch_t, true);
+	float4 fg = sample_cam_srgb_safe(layer_fg,   v_in.uv, cam_fg_m, cam_fg_t, true);
 
 	float4 res = ch + bg * (1.0 - saturate(ch.a));
 	res = fg + res * (1.0 - saturate(fg.a));

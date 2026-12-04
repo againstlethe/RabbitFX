@@ -95,6 +95,12 @@ void RenderGraph::cache_effect_params()
 	prep_p_.layer_char = gp(eff_prep_, "layer_char");
 	prep_p_.layer_fg = gp(eff_prep_, "layer_fg");
 	prep_p_.xfade_alpha = gp(eff_prep_, "xfade_alpha");
+	prep_p_.cam_bg_m = gp(eff_prep_, "cam_bg_m");
+	prep_p_.cam_bg_t = gp(eff_prep_, "cam_bg_t");
+	prep_p_.cam_ch_m = gp(eff_prep_, "cam_ch_m");
+	prep_p_.cam_ch_t = gp(eff_prep_, "cam_ch_t");
+	prep_p_.cam_fg_m = gp(eff_prep_, "cam_fg_m");
+	prep_p_.cam_fg_t = gp(eff_prep_, "cam_fg_t");
 
 	bokeh_p_.image = gp(eff_bokeh_, "image");
 	bokeh_p_.texel_size = gp(eff_bokeh_, "texel_size");
@@ -129,6 +135,8 @@ void RenderGraph::cache_effect_params()
 	scene_p_.cam_ch_t = gp(eff_scene_lit_, "cam_ch_t");
 	scene_p_.cam_fg_m = gp(eff_scene_lit_, "cam_fg_m");
 	scene_p_.cam_fg_t = gp(eff_scene_lit_, "cam_fg_t");
+	scene_p_.mosaic_bg_px = gp(eff_scene_lit_, "mosaic_bg_px");
+	scene_p_.mosaic_char_px = gp(eff_scene_lit_, "mosaic_char_px");
 
 	scene_p_.bg_exposure_ev = gp(eff_scene_lit_, "bg_exposure_ev");
 	scene_p_.char_exposure_ev = gp(eff_scene_lit_, "char_exposure_ev");
@@ -253,6 +261,7 @@ void RenderGraph::cache_effect_params()
 	lens_p_.vignette_color = gp(eff_lens_, "vignette_color");
 	lens_p_.grain_strength = gp(eff_lens_, "grain_strength");
 	lens_p_.grain_size = gp(eff_lens_, "grain_size");
+	lens_p_.sharpen_strength = gp(eff_lens_, "sharpen_strength");
 
 	lens_p_.exposure_ev = gp(eff_lens_, "exposure_ev");
 	lens_p_.contrast = gp(eff_lens_, "contrast");
@@ -284,6 +293,7 @@ void RenderGraph::cache_effect_params()
 	lens_p_.fx_glitch = gp(eff_lens_, "fx_glitch");
 	lens_p_.fx_signal_wave = gp(eff_lens_, "fx_signal_wave");
 	lens_p_.fx_flicker = gp(eff_lens_, "fx_flicker");
+	lens_p_.fx_mosaic_px = gp(eff_lens_, "fx_mosaic_px");
 }
 
 void RenderGraph::destroy_buffers()
@@ -568,8 +578,8 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		float tx = 0.0f;
 		float ty = 0.0f;
 	};
-	auto make_cam_plane = [](float scale, float roll_rad, float tx, float ty, float asp,
-				 bool auto_overscan_cover) -> CamPlane2D {
+	auto make_cam_plane = [](float scale, float roll_rad, float tx, float ty, float asp, bool auto_overscan_cover,
+				 bool steady_spin_cover = false) -> CamPlane2D {
 		const float safe_asp = std::max(asp, 0.25f);
 		float s = std::max(scale, 0.45f);
 		const float cr = std::cos(roll_rad);
@@ -577,11 +587,19 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		if (auto_overscan_cover) {
 			tx = std::clamp(tx, -0.42f, 0.42f);
 			ty = std::clamp(ty, -0.42f, 0.42f);
-			const float hx = 0.5f * (std::abs(cr) + std::abs(sr) / safe_asp);
-			const float hy = 0.5f * (std::abs(sr) * safe_asp + std::abs(cr));
 			const float avail_x = std::max(0.08f, 0.5f - std::abs(tx));
 			const float avail_y = std::max(0.08f, 0.5f - std::abs(ty));
-			const float min_s = std::max(hx / avail_x, hy / avail_y);
+			float min_s = 1.0f;
+			if (steady_spin_cover) {
+				// Constant diagonal bounding-circle cover during 360-deg spin -> zero zoom pumping & zero black corners!
+				const float diag_half_y = 0.5f * std::hypot(safe_asp, 1.0f);
+				const float diag_half_x = diag_half_y / safe_asp;
+				min_s = std::max(diag_half_x / avail_x, diag_half_y / avail_y);
+			} else {
+				const float hx = 0.5f * (std::abs(cr) + std::abs(sr) / safe_asp);
+				const float hy = 0.5f * (std::abs(sr) * safe_asp + std::abs(cr));
+				min_s = std::max(hx / avail_x, hy / avail_y);
+			}
 			if (s < min_s)
 				s = min_s;
 		}
@@ -596,6 +614,14 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	float cam_zm = cam_on ? std::clamp(params.cam_zoom, 0.75f, 2.60f) : 1.0f;
 	float cam_rl_deg = cam_on ? params.cam_roll_deg : 0.0f;
 	const float cam_par = std::clamp(params.cam_parallax, 0.0f, 1.60f);
+
+	// Per-shot continuous motion (horizontal/vertical glide, dolly breathe, orbit, pendulum roll, 360 spin, push-in)
+	if (cam_on) {
+		cam_px += trans_fx.cont_pan_x;
+		cam_py += trans_fx.cont_pan_y;
+		cam_zm = std::clamp(cam_zm + trans_fx.cont_zoom_add, 0.70f, 2.80f);
+		cam_rl_deg += trans_fx.cont_roll_deg;
+	}
 
 	// Organic cinema handheld micro-drift (multi-harmonic irrational Lissajous -> zero robotic loop!)
 	if (cam_on && params.cam_handheld > 0.001f) {
@@ -620,8 +646,8 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	const float fg_pan_k = 1.0f + 0.62f * cam_par;
 	const float bg_zoom_k = 1.0f - 0.24f * p_norm;
 	const float fg_zoom_k = 1.0f + 0.38f * cam_par;
-	const float bg_roll_k = 1.0f - 0.14f * p_norm;
-	const float fg_roll_k = 1.0f + 0.14f * cam_par;
+	const float bg_roll_k = trans_fx.steady_spin_overscan ? 1.0f : (1.0f - 0.14f * p_norm);
+	const float fg_roll_k = trans_fx.steady_spin_overscan ? 1.0f : (1.0f + 0.14f * cam_par);
 
 	float bg_tx = cam_px * bg_pan_k;
 	float bg_ty = cam_py * bg_pan_k;
@@ -656,9 +682,10 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 
 	const float roll_rad = cam_rl_deg * (kPi / 180.0f);
 	const bool bg_needs_overscan = buckets.has_bg;
-	const CamPlane2D cam_bg = make_cam_plane(bg_scale, roll_rad * bg_roll_k, bg_tx, bg_ty, aspect, bg_needs_overscan);
-	const CamPlane2D cam_ch = make_cam_plane(ch_scale, roll_rad, ch_tx, ch_ty, aspect, false);
-	const CamPlane2D cam_fg = make_cam_plane(fg_scale, roll_rad * fg_roll_k, fg_tx, fg_ty, aspect, false);
+	const CamPlane2D cam_bg = make_cam_plane(bg_scale, roll_rad * bg_roll_k, bg_tx, bg_ty, aspect,
+						 bg_needs_overscan, trans_fx.steady_spin_overscan);
+	const CamPlane2D cam_ch = make_cam_plane(ch_scale, roll_rad, ch_tx, ch_ty, aspect, false, false);
+	const CamPlane2D cam_fg = make_cam_plane(fg_scale, roll_rad * fg_roll_k, fg_tx, fg_ty, aspect, false, false);
 
 	gs_texture_t *raw_bg = buckets.has_bg && buckets.bg ? buckets.bg : dummy_black_tex_;
 	gs_texture_t *raw_bg_bypass =
@@ -742,6 +769,12 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 			set_tex(prep_p_.layer_bg, raw_bg);
 			set_tex(prep_p_.layer_char, raw_ch);
 			set_tex(prep_p_.layer_fg, raw_fg);
+			set_vec4(prep_p_.cam_bg_m, cam_bg.m00, cam_bg.m01, cam_bg.m10, cam_bg.m11);
+			set_vec2(prep_p_.cam_bg_t, cam_bg.tx, cam_bg.ty);
+			set_vec4(prep_p_.cam_ch_m, cam_ch.m00, cam_ch.m01, cam_ch.m10, cam_ch.m11);
+			set_vec2(prep_p_.cam_ch_t, cam_ch.tx, cam_ch.ty);
+			set_vec4(prep_p_.cam_fg_m, cam_fg.m00, cam_fg.m01, cam_fg.m10, cam_fg.m11);
+			set_vec2(prep_p_.cam_fg_t, cam_fg.tx, cam_fg.ty);
 			end_pass(rt, eff_prep_, "CompositeOriginal", width, height);
 			orig_tex = gs_texrender_get_texture(rt);
 		}
@@ -916,6 +949,10 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 		set_vec2(scene_p_.cam_ch_t, cam_ch.tx, cam_ch.ty);
 		set_vec4(scene_p_.cam_fg_m, cam_fg.m00, cam_fg.m01, cam_fg.m10, cam_fg.m11);
 		set_vec2(scene_p_.cam_fg_t, cam_fg.tx, cam_fg.ty);
+
+		const float scaled_mosaic = (params.fx_mosaic > 0.5f) ? (params.fx_mosaic * res_scale) : 0.0f;
+		set_float(scene_p_.mosaic_bg_px, (params.fx_mosaic_target == 2) ? scaled_mosaic : 0.0f);
+		set_float(scene_p_.mosaic_char_px, (params.fx_mosaic_target == 1) ? scaled_mosaic : 0.0f);
 
 		set_float(scene_p_.bg_exposure_ev, params.bg_exposure);
 		set_float(scene_p_.char_exposure_ev, params.char_exposure);
@@ -1194,6 +1231,7 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	set_vec3_color(lens_p_.vignette_color, params.vignette_color, true);
 	set_float(lens_p_.grain_strength, params.lens_enabled ? params.grain_strength : 0.0f);
 	set_float(lens_p_.grain_size, params.grain_size);
+	set_float(lens_p_.sharpen_strength, std::clamp(params.sharpen_strength, 0.0f, 1.50f));
 
 	set_float(lens_p_.exposure_ev, params.color_enabled ? params.exposure : 0.0f);
 	set_float(lens_p_.contrast, params.color_enabled ? params.contrast : 1.0f);
@@ -1235,6 +1273,9 @@ float RenderGraph::render(const SceneBucketTextures &buckets, uint32_t width, ui
 	set_float(lens_p_.fx_glitch, params.fx_glitch);
 	set_float(lens_p_.fx_signal_wave, params.fx_signal_wave);
 	set_float(lens_p_.fx_flicker, params.fx_flicker);
+	const float full_mosaic_px =
+		(params.fx_mosaic > 0.5f && params.fx_mosaic_target == 0) ? (params.fx_mosaic * res_scale) : 0.0f;
+	set_float(lens_p_.fx_mosaic_px, full_mosaic_px);
 
 	gs_enable_depth_test(false);
 	gs_set_cull_mode(GS_NEITHER);
@@ -1477,8 +1518,10 @@ bool RenderGraph::analyze_scene_for_auto_adapt(const SceneBucketTextures &bucket
 	p.character_sources = base_params.character_sources;
 	p.ui_bypass_sources = base_params.ui_bypass_sources;
 	p.blur_bypass_sources = base_params.blur_bypass_sources;
+	p.mosaic_sources = base_params.mosaic_sources;
 	p.layer_blur_overrides = base_params.layer_blur_overrides;
 	p.layer_exposure_overrides = base_params.layer_exposure_overrides;
+	p.layer_mosaic_overrides = base_params.layer_mosaic_overrides;
 	p.quality_tier = base_params.quality_tier;
 	p.morph_duration = base_params.morph_duration;
 	p.ab_compare_enabled = base_params.ab_compare_enabled;
@@ -1494,10 +1537,19 @@ bool RenderGraph::analyze_scene_for_auto_adapt(const SceneBucketTextures &bucket
 	p.cam_parallax = base_params.cam_parallax;
 	p.cam_dof_rack = base_params.cam_dof_rack;
 	p.cam_handheld = base_params.cam_handheld;
+	p.cam_motion_mode = base_params.cam_motion_mode;
+	p.cam_motion_speed = base_params.cam_motion_speed;
+	p.cam_motion_amp = base_params.cam_motion_amp;
 	p.cam_transition_style = base_params.cam_transition_style;
 	p.cam_transition_dur = base_params.cam_transition_dur;
 	p.cam_sync_preset_transition = base_params.cam_sync_preset_transition;
 	p.active_camera_shot_id = base_params.active_camera_shot_id;
+	p.cam_beat_enabled = base_params.cam_beat_enabled;
+	p.cam_beat_audio_source = base_params.cam_beat_audio_source;
+	p.cam_beat_group_size = base_params.cam_beat_group_size;
+	p.cam_beat_switch_groups = base_params.cam_beat_switch_groups;
+	p.cam_beat_sensitivity = base_params.cam_beat_sensitivity;
+	p.cam_beat_order = base_params.cam_beat_order;
 
 	p.master_strength = 1.0f;
 	p.light_angle_deg = std::round(light_angle);

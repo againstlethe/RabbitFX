@@ -50,6 +50,8 @@ target_sources(
     src/filter/render-graph.cpp
     src/filter/anime-filter.hpp
     src/filter/anime-filter.cpp
+    src/filter/beat-detector.hpp
+    src/filter/beat-detector.cpp
     src/lut/cube-lut.hpp
     src/lut/cube-lut.cpp
     src/preset/preset-manager.hpp

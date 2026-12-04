@@ -33,12 +33,19 @@ struct TransitionFxState {
 	float ca_boost = 0.0f;     // Extra edge CA boost during whip pan (0..1.5)
 	float dolly_breath = 0.0f; // Subtle 2.5D zoom breath during preset/scene transition
 	float pan_breath_x = 0.0f; // Subtle 2.5D horizontal parallax glide during preset/scene transition
+	float cont_pan_x = 0.0f;   // Per-shot continuous motion Pan X offset
+	float cont_pan_y = 0.0f;   // Per-shot continuous motion Pan Y offset
+	float cont_zoom_add = 0.0f; // Per-shot continuous motion Zoom offset
+	float cont_roll_deg = 0.0f; // Per-shot continuous motion Roll/Spin angle (deg)
+	bool steady_spin_overscan = false; // Constant diagonal BG overscan during 360-deg spin
 
 	bool active() const
 	{
 		return std::abs(motion_vx) > 1e-4f || std::abs(motion_vy) > 1e-4f || zoom_blur > 1e-4f ||
 		       extra_dof_px > 0.01f || flash > 1e-4f || dip > 1e-4f || ca_boost > 1e-4f ||
-		       std::abs(dolly_breath) > 1e-4f || std::abs(pan_breath_x) > 1e-4f;
+		       std::abs(dolly_breath) > 1e-4f || std::abs(pan_breath_x) > 1e-4f ||
+		       std::abs(cont_pan_x) > 1e-4f || std::abs(cont_pan_y) > 1e-4f ||
+		       std::abs(cont_zoom_add) > 1e-4f || std::abs(cont_roll_deg) > 1e-3f || steady_spin_overscan;
 	}
 };
 
@@ -114,6 +121,12 @@ private:
 		gs_eparam_t *layer_char = nullptr;
 		gs_eparam_t *layer_fg = nullptr;
 		gs_eparam_t *xfade_alpha = nullptr;
+		gs_eparam_t *cam_bg_m = nullptr;
+		gs_eparam_t *cam_bg_t = nullptr;
+		gs_eparam_t *cam_ch_m = nullptr;
+		gs_eparam_t *cam_ch_t = nullptr;
+		gs_eparam_t *cam_fg_m = nullptr;
+		gs_eparam_t *cam_fg_t = nullptr;
 	};
 
 	struct BokehParams {
@@ -152,6 +165,8 @@ private:
 		gs_eparam_t *cam_ch_t = nullptr;
 		gs_eparam_t *cam_fg_m = nullptr;
 		gs_eparam_t *cam_fg_t = nullptr;
+		gs_eparam_t *mosaic_bg_px = nullptr;
+		gs_eparam_t *mosaic_char_px = nullptr;
 
 		gs_eparam_t *bg_exposure_ev = nullptr;
 		gs_eparam_t *char_exposure_ev = nullptr;
@@ -280,6 +295,7 @@ private:
 		gs_eparam_t *vignette_color = nullptr;
 		gs_eparam_t *grain_strength = nullptr;
 		gs_eparam_t *grain_size = nullptr;
+		gs_eparam_t *sharpen_strength = nullptr;
 
 		gs_eparam_t *exposure_ev = nullptr;
 		gs_eparam_t *contrast = nullptr;
@@ -311,6 +327,7 @@ private:
 		gs_eparam_t *fx_glitch = nullptr;
 		gs_eparam_t *fx_signal_wave = nullptr;
 		gs_eparam_t *fx_flicker = nullptr;
+		gs_eparam_t *fx_mosaic_px = nullptr;
 	};
 
 	void cache_effect_params();

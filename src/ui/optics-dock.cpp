@@ -363,6 +363,10 @@ OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
 		"font-size: 10.5px; padding: 1px 6px; }"
 		"QPushButton#ovfxTagBlur:hover { border-color: #F59E0B; color: #E2E8F0; }"
 		"QPushButton#ovfxTagBlur:checked { background: rgba(245, 158, 11, 0.24); color: #FDE68A; border-color: #F59E0B; font-weight: bold; }"
+		"QPushButton#ovfxTagMosaic { background: #1B2130; color: #94A3B8; border: 1px solid #2A3347; border-radius: 5px; "
+		"font-size: 10.5px; padding: 1px 6px; }"
+		"QPushButton#ovfxTagMosaic:hover { border-color: #10B981; color: #E2E8F0; }"
+		"QPushButton#ovfxTagMosaic:checked { background: rgba(16, 185, 129, 0.24); color: #A7F3D0; border-color: #10B981; font-weight: bold; }"
 		"QSlider::groove:horizontal { height: 4px; background: #252C3E; border-radius: 2px; }"
 		"QSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #5B7CFA, stop:1 #38BDF8); "
 		"border-radius: 2px; }"
@@ -412,10 +416,15 @@ OpticsDock::OpticsDock(QWidget *parent) : QWidget(parent)
 	connect(telemetry_timer_, &QTimer::timeout, this, &OpticsDock::updateTelemetry);
 	telemetry_timer_->start(750);
 
+	beat_ui_timer_ = new QTimer(this);
+	connect(beat_ui_timer_, &QTimer::timeout, this, &OpticsDock::updateBeatMonitor);
+	beat_ui_timer_->start(60);
+
 	obs_frontend_add_event_callback(on_obs_frontend_event, this);
 
 	refreshPresets();
 	refreshCameraShots();
+	refreshAudioSources();
 	refreshInstances();
 	refreshSceneBindings();
 	syncActiveObsScene(false);
@@ -716,11 +725,20 @@ void OpticsDock::onToggleLanguageClicked()
 	preset_cards_.clear();
 	camera_shot_cards_.clear();
 	camera_shot_grid_ = nullptr;
+	cam_beat_audio_combo_ = nullptr;
+	cam_beat_group_combo_ = nullptr;
+	cam_beat_switch_combo_ = nullptr;
+	cam_beat_order_combo_ = nullptr;
+	cam_beat_rule_hint_ = nullptr;
+	cam_beat_monitor_ = nullptr;
 	cam_transition_combo_ = nullptr;
+	cam_motion_combo_ = nullptr;
 	cam_framing_widget_ = nullptr;
 	rig_layout_ = nullptr;
 	light_dial_ = nullptr;
 	lut_path_edit_ = nullptr;
+	quick_mosaic_target_combo_ = nullptr;
+	mosaic_target_combo_ = nullptr;
 	quality_combo_ = nullptr;
 	preset_grid_ = nullptr;
 	preset_actions_grid_ = nullptr;
@@ -757,6 +775,7 @@ void OpticsDock::onToggleLanguageClicked()
 	PresetManager::instance().reload();
 	refreshPresets();
 	refreshCameraShots();
+	refreshAudioSources();
 	refreshInstances();
 	refreshSceneBindings();
 	syncActiveObsScene(false);
@@ -1067,6 +1086,55 @@ QWidget *OpticsDock::buildQuickTab()
 		[](FxParams &p, float v) { p.atmosphere_mix = v; },
 		LQ("一键增强或减弱画面柔光、发光光晕和漂浮微尘",
 		   "Master multiplier for bloom, anime diffusion, rays, and dust"));
+	addFloatSlider(
+		c3, LQ("🔍 画面锐化", "🔍 CAS Sharpen"), 0.0f, 1.50f, 2,
+		[](const FxParams &p) { return p.sharpen_strength; },
+		[](FxParams &p, float v) { p.sharpen_strength = v; },
+		LQ("AMD FidelityFX CAS 对比度自适应锐化：让皮套眼睛和发丝更清晰，绝不起丑陋白边（双击归零）",
+		   "Contrast-Adaptive Sharpening: crisp eyes & anime lineart with zero white halos (double-click resets)"));
+	addFloatSlider(
+		c3, LQ("🟩 马赛克", "🟩 Mosaic"), 0.0f, 64.0f, 0,
+		[](const FxParams &p) { return p.fx_mosaic; },
+		[](FxParams &p, float v) { p.fx_mosaic = v; },
+		LQ("正方形像素马赛克（可在下方切换全画面 / 仅角色打码 / 仅背景 / 仅指定图层，也可在「📑 图层」页单独给任意层打码）",
+		   "Square pixel mosaic (choose Full Scene / Character / BG / Selected Layers below, or set per-layer mosaic in Layers tab)"),
+		" px");
+
+	auto *qmos_row = new QHBoxLayout();
+	qmos_row->setContentsMargins(0, 0, 0, 2);
+	qmos_row->setSpacing(5);
+	quick_mosaic_target_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(quick_mosaic_target_combo_);
+	quick_mosaic_target_combo_->setFixedHeight(25);
+	quick_mosaic_target_combo_->addItem(LQ("📺 全画面像素化", "📺 Full Scene"), 0);
+	quick_mosaic_target_combo_->addItem(LQ("👤 仅角色打码", "👤 Character Only"), 1);
+	quick_mosaic_target_combo_->addItem(LQ("🖼 仅背景像素化", "🖼 BG Only"), 2);
+	quick_mosaic_target_combo_->addItem(LQ("📑 仅指定图层", "📑 Selected Layers"), 3);
+
+	auto *pick_mosaic_layer_btn = new QPushButton(LQ("选图层 →", "Pick Layers →"));
+	pick_mosaic_layer_btn->setFixedHeight(25);
+	pick_mosaic_layer_btn->setCursor(Qt::PointingHandCursor);
+	pick_mosaic_layer_btn->setToolTip(
+		LQ("跳转到「📑 图层」页勾选需要打码的图层，或为不同图层分别设置独立马赛克大小",
+		   "Jump to Layers tab to check layers for mosaic or set independent per-layer mosaic sizes"));
+	qmos_row->addWidget(quick_mosaic_target_combo_, 1);
+	qmos_row->addWidget(pick_mosaic_layer_btn);
+	c3->addLayout(qmos_row);
+
+	connect(quick_mosaic_target_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.fx_mosaic_target = quick_mosaic_target_combo_->itemData(idx).toInt();
+		syncWidgetsFromParams(working_params_, quick_mosaic_target_combo_);
+		pushUiParamsToFilter(false, true);
+	});
+	connect(pick_mosaic_layer_btn, &QPushButton::clicked, this, [this]() {
+		if (nav_bar_ && pages_stack_) {
+			nav_bar_->setCurrentIndex(3);
+			pages_stack_->setCurrentIndex(3);
+		}
+	});
 
 	auto *rst_row = new QHBoxLayout();
 	rst_row->setSpacing(5);
@@ -1117,36 +1185,44 @@ QWidget *OpticsDock::buildCameraTab()
 	sc->addWidget(grid_host);
 
 	auto *btn_row = new QHBoxLayout();
-	btn_row->setSpacing(5);
+	btn_row->setSpacing(4);
 
-	auto *save_shot_btn = new QPushButton(LQ("＋ 存机位", "+ Save Shot"));
-	save_shot_btn->setObjectName("ovfxPrimaryBtn");
+	auto *update_shot_btn = new QPushButton(LQ("💾 更新", "💾 Update"));
+	update_shot_btn->setObjectName("ovfxPrimaryBtn");
+	update_shot_btn->setFixedHeight(26);
+	update_shot_btn->setMinimumWidth(0);
+	update_shot_btn->setCursor(Qt::PointingHandCursor);
+	update_shot_btn->setToolTip(LQ("把当前画面构图与持续运镜设置保存到当前选中的机位卡片中",
+				       "Save current framing & continuous motion into the currently selected shot card"));
+
+	auto *save_shot_btn = new QPushButton(LQ("＋ 新建", "+ New"));
 	save_shot_btn->setFixedHeight(26);
 	save_shot_btn->setMinimumWidth(0);
 	save_shot_btn->setCursor(Qt::PointingHandCursor);
-	save_shot_btn->setToolTip(LQ("把当前画面构图保存为新机位（可选联动当前滤镜预设）",
-				     "Save current framing as a camera shot (optionally link active lighting preset)"));
+	save_shot_btn->setToolTip(LQ("把当前画面构图与持续运镜另存为新机位（可选联动当前滤镜预设）",
+				     "Save current framing & continuous motion as a new camera shot"));
 
 	auto *wide_btn = new QPushButton(LQ("↺ 全景", "↺ Wide"));
 	wide_btn->setFixedHeight(26);
 	wide_btn->setMinimumWidth(0);
 	wide_btn->setCursor(Qt::PointingHandCursor);
-	wide_btn->setToolTip(LQ("丝滑运镜回到 1.00× 全景原画", "Smoothly glide back to 1.00x Wide shot"));
+	wide_btn->setToolTip(LQ("丝滑运镜回到 1.00× 全景静止原画", "Smoothly glide back to static 1.00x Wide shot"));
 
-	auto *del_btn = new QPushButton(LQ("删除", "Del"));
+	auto *del_btn = new QPushButton(LQ("删", "Del"));
 	del_btn->setFixedHeight(26);
 	del_btn->setMinimumWidth(0);
 	del_btn->setCursor(Qt::PointingHandCursor);
 	del_btn->setToolTip(LQ("删除当前选中的镜头机位", "Delete currently selected camera shot"));
 
-	auto *def_btn = new QPushButton(LQ("默认", "Reset"));
+	auto *def_btn = new QPushButton(LQ("重置", "Reset"));
 	def_btn->setFixedHeight(26);
 	def_btn->setMinimumWidth(0);
 	def_btn->setCursor(Qt::PointingHandCursor);
 	def_btn->setToolTip(LQ("恢复内置 6 个经典直播机位", "Restore 6 built-in VTuber camera shots"));
 
+	btn_row->addWidget(update_shot_btn, 2);
 	btn_row->addWidget(save_shot_btn, 2);
-	btn_row->addWidget(wide_btn, 1);
+	btn_row->addWidget(wide_btn, 2);
 	btn_row->addWidget(del_btn, 1);
 	btn_row->addWidget(def_btn, 1);
 	sc->addLayout(btn_row);
@@ -1159,13 +1235,236 @@ QWidget *OpticsDock::buildCameraTab()
 	hk_hint->setStyleSheet("color: #7C8AA5; font-size: 10px; background: transparent; padding-top: 2px;");
 	sc->addWidget(hk_hint);
 
+	connect(update_shot_btn, &QPushButton::clicked, this, &OpticsDock::onUpdateCameraShotClicked);
 	connect(save_shot_btn, &QPushButton::clicked, this, &OpticsDock::onSaveCameraShotClicked);
 	connect(wide_btn, &QPushButton::clicked, this, &OpticsDock::onResetCameraWideClicked);
 	connect(del_btn, &QPushButton::clicked, this, &OpticsDock::onDeleteCameraShotClicked);
 	connect(def_btn, &QPushButton::clicked, this, &OpticsDock::onResetDefaultCameraShotsClicked);
 	lay->addWidget(shots_card);
 
-	// --- 卡片 2：电影转场与 2.5D 视差 ---
+	// --- 卡片 2：🎵 音频节拍自动运镜（选定音频通道 + 自动识别 BPM 节拍 + 按节拍组切镜） ---
+	auto *beat_card = new StudioCard(
+		LQ("🎵 音频节拍自动运镜", "🎵 Audio Beat Auto-Cam"),
+		LQ("监听任意 OBS 混音轨或单独音频源（如伴奏/网易云/桌面音频），实时识别音乐节拍与 BPM，并按你设定的「节拍组」自动丝滑切换上方机位预设（关闭面板也会继续运行）。",
+		   "Listen to any OBS Master Track or individual audio source (BGM/Music/Desktop), auto-detect live beats & BPM, and cut between camera shots every N beat groups."));
+	auto *bc = beat_card->bodyLayout();
+
+	addBoolToggle(
+		bc, LQ("🎵 开启节拍自动切镜", "🎵 Enable Beat Auto-Cam"),
+		[](const FxParams &p) { return p.cam_beat_enabled; },
+		[](FxParams &p, bool v) {
+			if (v)
+				p.cam_enabled = true;
+			p.cam_beat_enabled = v;
+		},
+		LQ("打开后将实时监听下方音频通道，每满指定数量的节拍组自动切到下一个镜头机位",
+		   "Automatically switches camera shots on the downbeat every N detected beat groups"));
+
+	auto *audio_row = new QHBoxLayout();
+	audio_row->setSpacing(5);
+	auto *audio_lbl = new QLabel(LQ("音频通道", "Channel"));
+	audio_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	cam_beat_audio_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_beat_audio_combo_);
+	auto *audio_scan_btn = new QPushButton(QStringLiteral("↻"));
+	audio_scan_btn->setFixedSize(28, 28);
+	audio_scan_btn->setCursor(Qt::PointingHandCursor);
+	audio_scan_btn->setToolTip(LQ("刷新 OBS 音频源列表", "Refresh OBS audio sources"));
+	audio_row->addWidget(audio_lbl);
+	audio_row->addWidget(cam_beat_audio_combo_, 1);
+	audio_row->addWidget(audio_scan_btn);
+	bc->addLayout(audio_row);
+
+	connect(audio_scan_btn, &QPushButton::clicked, this, &OpticsDock::refreshAudioSources);
+	connect(cam_beat_audio_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_beat_audio_source = cam_beat_audio_combo_->itemData(idx).toString().toStdString();
+		pushUiParamsToFilter(false, true);
+	});
+
+	cam_beat_monitor_ = new BeatMonitorWidget();
+	bc->addWidget(cam_beat_monitor_);
+
+	auto *grp_row = new QHBoxLayout();
+	grp_row->setSpacing(6);
+
+	auto *gs_box = new QVBoxLayout();
+	gs_box->setContentsMargins(0, 0, 0, 0);
+	gs_box->setSpacing(3);
+	auto *gs_lbl = new QLabel(LQ("每组拍数", "Beats / Group"));
+	gs_lbl->setStyleSheet("color: #94A3B8; font-size: 10.5px; background: transparent;");
+	cam_beat_group_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_beat_group_combo_);
+	cam_beat_group_combo_->setFixedHeight(26);
+	cam_beat_group_combo_->addItem(LQ("1 拍 / 组", "1 Beat"), 1);
+	cam_beat_group_combo_->addItem(LQ("2 拍 / 组", "2 Beats"), 2);
+	cam_beat_group_combo_->addItem(LQ("3 拍 / 组 (3/4)", "3 Beats (3/4)"), 3);
+	cam_beat_group_combo_->addItem(LQ("4 拍 / 组 (4/4 标准)", "4 Beats (4/4)"), 4);
+	cam_beat_group_combo_->addItem(LQ("6 拍 / 组 (6/8)", "6 Beats (6/8)"), 6);
+	cam_beat_group_combo_->addItem(LQ("8 拍 / 组", "8 Beats"), 8);
+	cam_beat_group_combo_->addItem(LQ("16 拍 / 组", "16 Beats"), 16);
+	gs_box->addWidget(gs_lbl);
+	gs_box->addWidget(cam_beat_group_combo_);
+
+	auto *sg_box = new QVBoxLayout();
+	sg_box->setContentsMargins(0, 0, 0, 0);
+	sg_box->setSpacing(3);
+	auto *sg_lbl = new QLabel(LQ("几组切一次镜头", "Switch Every"));
+	sg_lbl->setStyleSheet("color: #94A3B8; font-size: 10.5px; background: transparent;");
+	cam_beat_switch_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_beat_switch_combo_);
+	cam_beat_switch_combo_->setFixedHeight(26);
+	for (int g : {1, 2, 3, 4, 6, 8, 12, 16}) {
+		cam_beat_switch_combo_->addItem(LQ("每 %1 个节拍组", "Every %1 Groups").arg(g), g);
+	}
+	sg_box->addWidget(sg_lbl);
+	sg_box->addWidget(cam_beat_switch_combo_);
+
+	grp_row->addLayout(gs_box, 1);
+	grp_row->addLayout(sg_box, 1);
+	bc->addLayout(grp_row);
+
+	cam_beat_rule_hint_ = new QLabel();
+	cam_beat_rule_hint_->setWordWrap(true);
+	cam_beat_rule_hint_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+	cam_beat_rule_hint_->setStyleSheet("color: #7DD3FC; font-size: 10.5px; background: transparent;");
+	bc->addWidget(cam_beat_rule_hint_);
+
+	connect(cam_beat_group_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_beat_group_size = cam_beat_group_combo_->itemData(idx).toInt();
+		updateBeatRuleHint();
+		pushUiParamsToFilter(false, true);
+	});
+	connect(cam_beat_switch_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_beat_switch_groups = cam_beat_switch_combo_->itemData(idx).toInt();
+		updateBeatRuleHint();
+		pushUiParamsToFilter(false, true);
+	});
+
+	auto *ord_row = new QHBoxLayout();
+	ord_row->setSpacing(5);
+	auto *ord_lbl = new QLabel(LQ("切镜顺序", "Order"));
+	ord_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	cam_beat_order_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_beat_order_combo_);
+	cam_beat_order_combo_->addItem(LQ("🔁 顺序循环", "🔁 Sequential"), 0);
+	cam_beat_order_combo_->addItem(LQ("🎲 智能随机（不连重）", "🎲 Smart Shuffle"), 1);
+	cam_beat_order_combo_->addItem(LQ("↔ 往返巡航", "↔ Ping-Pong"), 2);
+
+	auto *test_cut_btn = new QPushButton(LQ("⚡ 试切", "⚡ Next"));
+	test_cut_btn->setFixedHeight(28);
+	test_cut_btn->setCursor(Qt::PointingHandCursor);
+	test_cut_btn->setToolTip(LQ("立刻按当前切镜顺序和转场风格切到下一个机位预览效果",
+				    "Immediately test-cut to the next shot using the selected cycle order & transition"));
+	ord_row->addWidget(ord_lbl);
+	ord_row->addWidget(cam_beat_order_combo_, 1);
+	ord_row->addWidget(test_cut_btn);
+	bc->addLayout(ord_row);
+
+	connect(cam_beat_order_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_beat_order = cam_beat_order_combo_->itemData(idx).toInt();
+		pushUiParamsToFilter(false, true);
+	});
+	connect(test_cut_btn, &QPushButton::clicked, this, [this]() {
+		if (!active_handle_)
+			return;
+		if (AnimeFilter::trigger_next_beat_shot(active_handle_)) {
+			FxParams live_p{};
+			if (AnimeFilter::get_instance_params(active_handle_, live_p)) {
+				working_params_.cam_enabled = live_p.cam_enabled;
+				working_params_.cam_pan_x = live_p.cam_pan_x;
+				working_params_.cam_pan_y = live_p.cam_pan_y;
+				working_params_.cam_zoom = live_p.cam_zoom;
+				working_params_.cam_roll_deg = live_p.cam_roll_deg;
+				working_params_.cam_parallax = live_p.cam_parallax;
+				working_params_.cam_dof_rack = live_p.cam_dof_rack;
+				working_params_.cam_handheld = live_p.cam_handheld;
+				working_params_.cam_motion_mode = live_p.cam_motion_mode;
+				working_params_.cam_motion_speed = live_p.cam_motion_speed;
+				working_params_.cam_motion_amp = live_p.cam_motion_amp;
+				working_params_.active_camera_shot_id = live_p.active_camera_shot_id;
+				syncWidgetsFromParams(working_params_);
+			}
+		}
+	});
+
+	addFloatSlider(
+		bc, LQ("🎚️ 节拍灵敏度", "🎚️ Beat Sensitivity"), 0.00f, 1.00f, 2,
+		[](const FxParams &p) { return p.cam_beat_sensitivity; },
+		[](FxParams &p, float v) { p.cam_beat_sensitivity = v; },
+		LQ("往左只抓重低音强鼓点，往右连轻柔抒情歌/钢琴吉他也能敏锐踩拍（双击恢复 0.55）",
+		   "Lower = strong kick drums only; Higher = picks up softer acoustic/piano beats (double-click resets to 0.55)"));
+
+	lay->addWidget(beat_card);
+
+	// --- 卡片 3：每机位独立持续运镜（持续移动 / 持续旋转） ---
+	auto *motion_card = new StudioCard(
+		LQ("🔄 机位持续运镜（移动 / 旋转）", "🔄 Per-Shot Continuous Motion"),
+		LQ("为当前机位设置到达后的持续移动或旋转（自动带 2.5D 前后景视差）；调好后点上方「💾 更新」即可绑定到该机位，不同机位可各自不同！",
+		   "Set continuous glide, orbit, sway, or 360° spin for this shot (with 2.5D parallax). Click \"💾 Update\" above to save it per shot!"));
+	auto *mc = motion_card->bodyLayout();
+
+	auto *m_row = new QHBoxLayout();
+	m_row->setSpacing(6);
+	auto *m_lbl = new QLabel(LQ("持续方式", "Motion"));
+	m_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	cam_motion_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(cam_motion_combo_);
+	cam_motion_combo_->addItem(LQ("⏹ 静止（无持续运镜）", "⏹ Static (Off)"), 0);
+	cam_motion_combo_->addItem(LQ("↔ 水平往返平移（2.5D 横移）", "↔ Horizontal Glide (2.5D Pan)"), 1);
+	cam_motion_combo_->addItem(LQ("↕ 垂直往返升降（摇臂升降）", "↕ Vertical Crane (Tilt Glide)"), 2);
+	cam_motion_combo_->addItem(LQ("🔍 呼吸推拉（缓慢缩放呼吸）", "🔍 Dolly Breathe (Slow Zoom)"), 3);
+	cam_motion_combo_->addItem(LQ("🌀 环绕漂移（圆形 2.5D 轨道）", "🌀 Orbit Drift (2.5D Circular)"), 4);
+	cam_motion_combo_->addItem(LQ("↻ 摇摆旋转（轻柔荷兰角摆动）", "↻ Pendulum Roll (Tilt Sway)"), 5);
+	cam_motion_combo_->addItem(LQ("🔄 360° 持续旋转（匀速自转）", "🔄 Continuous 360° Spin"), 6);
+	cam_motion_combo_->addItem(LQ("🎞 电影推轨（单程缓慢推进）", "🎞 Cinema Push-In (One-Way)"), 7);
+	m_row->addWidget(m_lbl);
+	m_row->addWidget(cam_motion_combo_, 1);
+	mc->addLayout(m_row);
+
+	connect(cam_motion_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.cam_enabled = true;
+		working_params_.cam_motion_mode = cam_motion_combo_->itemData(idx).toInt();
+		pushUiParamsToFilter(false, true);
+	});
+
+	addFloatSlider(
+		mc, LQ("⚡ 运镜速度", "⚡ Speed"), -2.00f, 2.00f, 2,
+		[](const FxParams &p) { return p.cam_motion_speed; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_motion_speed = v;
+		},
+		LQ("正值正向移动/顺时针旋转，负值反向移动/逆时针旋转，0 为暂停（双击恢复 0.45）",
+		   "Positive = forward/clockwise, negative = reverse/counter-clockwise, 0 = paused (double-click resets to 0.45)"));
+
+	addFloatSlider(
+		mc, LQ("📐 移动/摇摆幅度", "📐 Amplitude"), 0.00f, 1.50f, 2,
+		[](const FxParams &p) { return p.cam_motion_amp; },
+		[](FxParams &p, float v) {
+			p.cam_enabled = true;
+			p.cam_motion_amp = v;
+		},
+		LQ("控制平移距离、推拉幅度或摇摆倾角范围；360° 旋转模式直接由速度控制转速（双击恢复 0.35）",
+		   "Controls pan range, zoom depth, or sway angle; 360° spin uses Speed directly (double-click resets to 0.35)"));
+
+	lay->addWidget(motion_card);
+
+	// --- 卡片 3：电影转场与 2.5D 视差 ---
 	auto *trans_card = new StudioCard(
 		LQ("✨ 转场风格与 2.5D 视差", "✨ Transition & 2.5D Parallax"),
 		LQ("选择切机位与切滤镜预设时的运动曲线与镜头特效；视差越大，背景/人物/前景之间的纵深立体错位感越强。",
@@ -1248,7 +1547,6 @@ QWidget *OpticsDock::buildCameraTab()
 		working_params_.cam_pan_x = px;
 		working_params_.cam_pan_y = py;
 		working_params_.cam_zoom = zm;
-		working_params_.active_camera_shot_id.clear();
 		syncWidgetsFromParams(working_params_, cam_framing_widget_);
 		pushUiParamsToFilter(false, false);
 		scheduleDebouncedPersist();
@@ -1265,7 +1563,6 @@ QWidget *OpticsDock::buildCameraTab()
 		[](FxParams &p, float v) {
 			p.cam_enabled = true;
 			p.cam_zoom = v;
-			p.active_camera_shot_id.clear();
 		},
 		LQ("拉近特写或微微拉远，背景会自动微过扫确保永不露黑边（双击回 1.00×）",
 		   "Dolly in/out; BG auto-overscans so black corners never appear (double-click resets to 1.00x)"),
@@ -1276,7 +1573,6 @@ QWidget *OpticsDock::buildCameraTab()
 		[](FxParams &p, float v) {
 			p.cam_enabled = true;
 			p.cam_pan_x = v;
-			p.active_camera_shot_id.clear();
 		},
 		LQ("正值镜头右移（人物居左，适合右侧放弹幕/游戏），负值镜头左移（双击归零）",
 		   "Positive moves viewfinder right (avatar sits on left third); negative moves left (double-click resets)"));
@@ -1286,7 +1582,6 @@ QWidget *OpticsDock::buildCameraTab()
 		[](FxParams &p, float v) {
 			p.cam_enabled = true;
 			p.cam_pan_y = v;
-			p.active_camera_shot_id.clear();
 		},
 		LQ("负值向上移取景框对准脸部特写，正值向下移展示下半身（双击归零）",
 		   "Negative frames higher toward the face for close-ups; positive frames lower (double-click resets)"));
@@ -1296,7 +1591,6 @@ QWidget *OpticsDock::buildCameraTab()
 		[](FxParams &p, float v) {
 			p.cam_enabled = true;
 			p.cam_roll_deg = v;
-			p.active_camera_shot_id.clear();
 		},
 		LQ("轻微倾角（±2°~4°）即可拍出极具张力的动漫特写镜头，长宽比自动校正不拉伸（双击归零）",
 		   "Subtle Dutch tilt (±2°–4°) adds anime drama with aspect-corrected rotation (double-click resets)"),
@@ -1307,7 +1601,6 @@ QWidget *OpticsDock::buildCameraTab()
 		[](FxParams &p, float v) {
 			p.cam_enabled = true;
 			p.cam_dof_rack = v;
-			p.active_camera_shot_id.clear();
 		},
 		LQ("叠加在背景虚化上的机位抽焦增量：切特写时自动加深背景光圈虚化，切回全景自动变清晰",
 		   "Extra optical bokeh delta for this shot: deepens BG blur on Close-Up and sharpens back on Wide"),
@@ -1340,6 +1633,9 @@ void OpticsDock::refreshCameraShots()
 			meta += QString(" · %1°").arg(s.roll_deg, 0, 'f', 1);
 		if (std::abs(s.dof_rack) >= 0.5f)
 			meta += QString(" · %1%2px").arg(s.dof_rack > 0 ? "+" : "").arg(s.dof_rack, 0, 'f', 0);
+		static const char *kMotionIcons[] = {"", " · ↔", " · ↕", " · 🔍", " · 🌀", " · ↻", " · 🔄", " · 🎞"};
+		if (s.motion_mode >= 1 && s.motion_mode <= 7)
+			meta += QString::fromUtf8(kMotionIcons[s.motion_mode]);
 		if (!s.linked_preset_id.empty())
 			meta += " · 🎨";
 
@@ -1360,6 +1656,93 @@ void OpticsDock::updateCameraShotSelection()
 	}
 }
 
+void OpticsDock::refreshAudioSources()
+{
+	if (!cam_beat_audio_combo_)
+		return;
+
+	const std::string desired =
+		working_params_.cam_beat_audio_source.empty() ? "__TRACK_0__" : working_params_.cam_beat_audio_source;
+
+	cam_beat_audio_combo_->blockSignals(true);
+	cam_beat_audio_combo_->clear();
+
+	cam_beat_audio_combo_->addItem(LQ("🎚️ OBS 混音轨 1（主混音）", "🎚️ OBS Track 1 (Master)"), "__TRACK_0__");
+	for (int t = 1; t < MAX_AUDIO_MIXES; ++t) {
+		cam_beat_audio_combo_->addItem(LQ("🎚️ OBS 混音轨 %1", "🎚️ OBS Track %1").arg(t + 1),
+					       QString("__TRACK_%1__").arg(t));
+	}
+
+	const auto sources = BeatDetector::list_obs_audio_sources();
+	for (const auto &nm : sources) {
+		const QString qn = QString::fromStdString(nm);
+		cam_beat_audio_combo_->addItem(QString::fromUtf8("🔊 ") + qn, qn);
+	}
+
+	int idx = cam_beat_audio_combo_->findData(QString::fromStdString(desired));
+	if (idx < 0) {
+		const QString qd = QString::fromStdString(desired);
+		cam_beat_audio_combo_->addItem(LQ("🔊 %1（离线）", "🔊 %1 (Offline)").arg(qd), qd);
+		idx = cam_beat_audio_combo_->count() - 1;
+	}
+	cam_beat_audio_combo_->setCurrentIndex(std::max(0, idx));
+	cam_beat_audio_combo_->blockSignals(false);
+}
+
+void OpticsDock::updateBeatRuleHint()
+{
+	if (!cam_beat_rule_hint_)
+		return;
+	const int gs = std::clamp(working_params_.cam_beat_group_size, 1, 16);
+	const int sg = std::clamp(working_params_.cam_beat_switch_groups, 1, 16);
+	const int total = gs * sg;
+	cam_beat_rule_hint_->setText(
+		LQ("当前节奏：每 %1 个节拍组切换镜头（每组 %2 拍 = 共 %3 拍切一次）",
+		   "Cut Rhythm: every %1 beat groups (%2 beats/group = %3 beats per cut)")
+			.arg(sg)
+			.arg(gs)
+			.arg(total));
+}
+
+void OpticsDock::updateBeatMonitor()
+{
+	if (!isVisible() || !active_handle_)
+		return;
+
+	const bool on_cam_tab = (pages_stack_ && pages_stack_->currentIndex() == 1);
+	if (!on_cam_tab && !working_params_.cam_beat_enabled)
+		return;
+
+	BeatTelemetry tel{};
+	std::string live_shot_id;
+	if (!AnimeFilter::get_instance_beat_telemetry(active_handle_, tel, live_shot_id))
+		return;
+
+	if (on_cam_tab && cam_beat_monitor_) {
+		cam_beat_monitor_->setTelemetry(tel);
+	}
+
+	// Keep active shot card & 16:9 viewfinder synced when beat detector auto-cuts to a new shot
+	if (!live_shot_id.empty() && live_shot_id != working_params_.active_camera_shot_id && !pending_undo_) {
+		FxParams live_p{};
+		if (AnimeFilter::get_instance_params(active_handle_, live_p)) {
+			working_params_.cam_enabled = live_p.cam_enabled;
+			working_params_.cam_pan_x = live_p.cam_pan_x;
+			working_params_.cam_pan_y = live_p.cam_pan_y;
+			working_params_.cam_zoom = live_p.cam_zoom;
+			working_params_.cam_roll_deg = live_p.cam_roll_deg;
+			working_params_.cam_parallax = live_p.cam_parallax;
+			working_params_.cam_dof_rack = live_p.cam_dof_rack;
+			working_params_.cam_handheld = live_p.cam_handheld;
+			working_params_.cam_motion_mode = live_p.cam_motion_mode;
+			working_params_.cam_motion_speed = live_p.cam_motion_speed;
+			working_params_.cam_motion_amp = live_p.cam_motion_amp;
+			working_params_.active_camera_shot_id = live_p.active_camera_shot_id;
+			syncWidgetsFromParams(working_params_);
+		}
+	}
+}
+
 void OpticsDock::applyCameraShotToHandle(void *handle, const CameraShot &shot, bool is_active_ui, bool record_undo)
 {
 	if (!handle)
@@ -1375,6 +1758,9 @@ void OpticsDock::applyCameraShotToHandle(void *handle, const CameraShot &shot, b
 		working_params_.cam_parallax = std::clamp(shot.parallax, 0.0f, 1.60f);
 		working_params_.cam_dof_rack = std::clamp(shot.dof_rack, -8.0f, 24.0f);
 		working_params_.cam_handheld = std::clamp(shot.handheld, 0.0f, 1.0f);
+		working_params_.cam_motion_mode = std::clamp(shot.motion_mode, 0, 7);
+		working_params_.cam_motion_speed = std::clamp(shot.motion_speed, -2.0f, 2.0f);
+		working_params_.cam_motion_amp = std::clamp(shot.motion_amp, 0.0f, 1.50f);
 		working_params_.active_camera_shot_id = shot.id;
 		syncWidgetsFromParams(working_params_);
 	}
@@ -1481,6 +1867,9 @@ void OpticsDock::onSaveCameraShotClicked()
 	s.parallax = working_params_.cam_parallax;
 	s.dof_rack = working_params_.cam_dof_rack;
 	s.handheld = working_params_.cam_handheld;
+	s.motion_mode = working_params_.cam_motion_mode;
+	s.motion_speed = working_params_.cam_motion_speed;
+	s.motion_amp = working_params_.cam_motion_amp;
 	s.linked_preset_id = linked_pid;
 	shots.push_back(s);
 	PresetManager::instance().save_camera_shots(shots);
@@ -1488,6 +1877,45 @@ void OpticsDock::onSaveCameraShotClicked()
 	working_params_.active_camera_shot_id = s.id;
 	refreshCameraShots();
 	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onUpdateCameraShotClicked()
+{
+	if (working_params_.active_camera_shot_id.empty()) {
+		onSaveCameraShotClicked();
+		return;
+	}
+	auto shots = PresetManager::instance().camera_shots();
+	bool found = false;
+	QString updated_name;
+	for (auto &s : shots) {
+		if (s.id == working_params_.active_camera_shot_id) {
+			s.pan_x = working_params_.cam_pan_x;
+			s.pan_y = working_params_.cam_pan_y;
+			s.zoom = working_params_.cam_zoom;
+			s.roll_deg = working_params_.cam_roll_deg;
+			s.parallax = working_params_.cam_parallax;
+			s.dof_rack = working_params_.cam_dof_rack;
+			s.handheld = working_params_.cam_handheld;
+			s.motion_mode = working_params_.cam_motion_mode;
+			s.motion_speed = working_params_.cam_motion_speed;
+			s.motion_amp = working_params_.cam_motion_amp;
+			updated_name = QString::fromStdString(PresetManager::localized_shot_name(s));
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		onSaveCameraShotClicked();
+		return;
+	}
+	PresetManager::instance().save_camera_shots(shots);
+	refreshCameraShots();
+	pushUiParamsToFilter(false, true);
+	QMessageBox::information(
+		this, "RabbitFX",
+		LQ("已更新机位【%1】的构图与持续运镜设置。", "Updated framing & continuous motion for shot [%1].")
+			.arg(updated_name));
 }
 
 void OpticsDock::onResetCameraWideClicked()
@@ -1896,6 +2324,12 @@ QWidget *OpticsDock::buildFineTuneTab()
 		[](const FxParams &p) { return p.grain_strength; },
 		[](FxParams &p, float v) { p.grain_strength = v; },
 		LQ("细腻胶片质感，还能顺便消除直播压缩的色带断层", "Fine analog film texture that also reduces stream color banding"));
+	addFloatSlider(
+		l4, LQ("🔍 CAS 电影锐化", "🔍 CAS Sharpen"), 0.0f, 1.50f, 2,
+		[](const FxParams &p) { return p.sharpen_strength; },
+		[](FxParams &p, float v) { p.sharpen_strength = v; },
+		LQ("AMD FidelityFX CAS 对比度自适应锐化：提升眼睛与线稿清晰度且绝不起白边（不受光学总开关限制）",
+		   "Contrast-Adaptive Sharpening for crisp eyes & anime lineart with zero white halos"));
 
 	addBoolToggle(
 		l4, LQ("🎞️ 开启电影调色", "🎞️ Enable Color Grade"), [](const FxParams &p) { return p.color_enabled; },
@@ -2002,6 +2436,49 @@ QWidget *OpticsDock::buildFineTuneTab()
 		[](const FxParams &p) { return p.fx_flicker; },
 		[](FxParams &p, float v) { p.fx_flicker = v; },
 		LQ("屏幕轻微闪烁并有一道科幻全息光带从上往下扫过", "Subtle flicker with a descending sci-fi hologram scan bar"));
+
+	addFloatSlider(
+		l5, LQ("🟩 马赛克块大小", "🟩 Mosaic Size"), 0.0f, 64.0f, 0,
+		[](const FxParams &p) { return p.fx_mosaic; },
+		[](FxParams &p, float v) { p.fx_mosaic = v; },
+		LQ("正方形像素化马赛克（>0 即刻生效，无需额外开关；UI 弹幕豁免层始终保持清晰）",
+		   "Square pixel mosaic (active immediately when >0; UI/HUD bypass layers stay razor-sharp)"),
+		" px");
+
+	auto *mos_row = new QHBoxLayout();
+	mos_row->setSpacing(5);
+	auto *mos_lbl = new QLabel(LQ("马赛克范围", "Mosaic Target"));
+	mos_lbl->setStyleSheet("color: #CBD5E1; font-size: 11.5px; background: transparent;");
+	mosaic_target_combo_ = new NoWheelComboBox();
+	configure_responsive_combo(mosaic_target_combo_);
+	mosaic_target_combo_->addItem(LQ("📺 全画面像素化", "📺 Full Scene"), 0);
+	mosaic_target_combo_->addItem(LQ("👤 仅角色打码", "👤 Character Only"), 1);
+	mosaic_target_combo_->addItem(LQ("🖼 仅背景像素化", "🖼 BG Only"), 2);
+	mosaic_target_combo_->addItem(LQ("📑 仅指定图层", "📑 Selected Layers"), 3);
+	auto *mos_pick_btn = new QPushButton(LQ("选图层", "Layers"));
+	mos_pick_btn->setFixedHeight(28);
+	mos_pick_btn->setCursor(Qt::PointingHandCursor);
+	mos_pick_btn->setToolTip(LQ("打开「📑 图层」页勾选指定打码图层或设置单层马赛克",
+				    "Open Layers tab to select mosaic layers or set per-layer mosaic"));
+	mos_row->addWidget(mos_lbl);
+	mos_row->addWidget(mosaic_target_combo_, 1);
+	mos_row->addWidget(mos_pick_btn);
+	l5->addLayout(mos_row);
+
+	connect(mosaic_target_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+		if (syncing_ui_ || idx < 0)
+			return;
+		recordUndoPoint();
+		working_params_.fx_mosaic_target = mosaic_target_combo_->itemData(idx).toInt();
+		syncWidgetsFromParams(working_params_, mosaic_target_combo_);
+		pushUiParamsToFilter(false, true);
+	});
+	connect(mos_pick_btn, &QPushButton::clicked, this, [this]() {
+		if (nav_bar_ && pages_stack_) {
+			nav_bar_->setCurrentIndex(3);
+			pages_stack_->setCurrentIndex(3);
+		}
+	});
 	lay->addWidget(sec5);
 
 	// --- 手风琴 6：圆形聚光灯 ---
@@ -2150,8 +2627,8 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 
 	auto *layer_card = new StudioCard(
 		LQ("📑 图层管理", "📑 Scene Layers"),
-		LQ("每层都能单独调光圈模糊和明暗曝光（双击滑条回默认）；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰，弹幕建议两项都点亮。",
-		   "Set per-layer aperture blur & brightness (double-click any slider to reset). Tags: Char = subject, No FX = bypass grading/FX, Sharp = bypass blur (enable both for chat)."));
+		LQ("每层都能单独调光圈模糊、明暗曝光和像素马赛克（双击滑条归零）；点「角色」标皮套、「免特效」跳过滤镜调色、「免模糊」保持清晰、「马赛克」一键指定打码图层。",
+		   "Set per-layer blur, brightness & mosaic (double-click any slider to reset). Tags: Char = subject, No FX = bypass grading, Sharp = bypass blur, Mosaic = target layer for mosaic."));
 	auto *llay = layer_card->bodyLayout();
 
 	layer_cards_host_ = new QWidget();
@@ -2161,35 +2638,49 @@ QWidget *OpticsDock::buildLayersAndSettingsTab()
 	layer_cards_layout_->setSpacing(6);
 	llay->addWidget(layer_cards_host_);
 
-	auto *btn_row = new QHBoxLayout();
-	btn_row->setSpacing(5);
-	auto *refresh_layers_btn = new QPushButton(LQ("↻ 重扫", "↻ Scan"));
-	refresh_layers_btn->setFixedHeight(28);
+	auto *btn_grid = new QGridLayout();
+	btn_grid->setContentsMargins(0, 0, 0, 0);
+	btn_grid->setHorizontalSpacing(5);
+	btn_grid->setVerticalSpacing(5);
+
+	auto *refresh_layers_btn = new QPushButton(LQ("↻ 重扫图层", "↻ Rescan"));
+	refresh_layers_btn->setFixedHeight(26);
 	refresh_layers_btn->setMinimumWidth(0);
 	refresh_layers_btn->setCursor(Qt::PointingHandCursor);
 	refresh_layers_btn->setToolTip(LQ("重新扫描当前 OBS 场景的所有图层", "Rescan all layers in the active OBS scene"));
 
-	auto *clear_blur_btn = new QPushButton(LQ("🧹 清模糊", "🧹 Clear Blur"));
-	clear_blur_btn->setFixedHeight(28);
+	auto *clear_blur_btn = new QPushButton(LQ("🧹 清单层模糊", "🧹 Clear Blur"));
+	clear_blur_btn->setFixedHeight(26);
 	clear_blur_btn->setMinimumWidth(0);
 	clear_blur_btn->setCursor(Qt::PointingHandCursor);
 	clear_blur_btn->setToolTip(LQ("一键把所有图层的单独模糊清零", "Reset all per-layer blur overrides to 0"));
 
-	auto *clear_bright_btn = new QPushButton(LQ("☀ 清明暗", "☀ Reset Light"));
-	clear_bright_btn->setFixedHeight(28);
+	auto *clear_bright_btn = new QPushButton(LQ("☀ 清单层明暗", "☀ Reset Light"));
+	clear_bright_btn->setFixedHeight(26);
 	clear_bright_btn->setMinimumWidth(0);
 	clear_bright_btn->setCursor(Qt::PointingHandCursor);
 	clear_bright_btn->setToolTip(LQ("一键把所有图层的单独明暗恢复为 0.00 EV",
 					"Reset all per-layer brightness overrides to 0.00 EV"));
 
-	btn_row->addWidget(refresh_layers_btn, 1);
-	btn_row->addWidget(clear_blur_btn, 1);
-	btn_row->addWidget(clear_bright_btn, 1);
-	llay->addLayout(btn_row);
+	auto *clear_mosaic_btn = new QPushButton(LQ("🟩 清单层马赛克", "🟩 Clear Mosaic"));
+	clear_mosaic_btn->setFixedHeight(26);
+	clear_mosaic_btn->setMinimumWidth(0);
+	clear_mosaic_btn->setCursor(Qt::PointingHandCursor);
+	clear_mosaic_btn->setToolTip(LQ("一键取消所有图层的「马赛克」勾选并将所有单层打码清零",
+					"Uncheck all Mosaic layer tags and reset all per-layer mosaic sizes to 0 px"));
+
+	btn_grid->addWidget(refresh_layers_btn, 0, 0);
+	btn_grid->addWidget(clear_blur_btn, 0, 1);
+	btn_grid->addWidget(clear_bright_btn, 1, 0);
+	btn_grid->addWidget(clear_mosaic_btn, 1, 1);
+	btn_grid->setColumnStretch(0, 1);
+	btn_grid->setColumnStretch(1, 1);
+	llay->addLayout(btn_grid);
 
 	connect(refresh_layers_btn, &QPushButton::clicked, this, &OpticsDock::refreshSceneItems);
 	connect(clear_blur_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerBlurs);
 	connect(clear_bright_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerExposures);
+	connect(clear_mosaic_btn, &QPushButton::clicked, this, &OpticsDock::onClearAllLayerMosaics);
 	lay->addWidget(layer_card);
 
 	auto *perf_card = new StudioCard(
@@ -2599,17 +3090,23 @@ void OpticsDock::applyPresetToHandle(void *handle, const PresetEntry &entry, boo
 	if (allow_assets) {
 		auto clean_uis = strip_managed_names(split_source_list(base_p.ui_bypass_sources));
 		auto clean_blurbyp = strip_managed_names(split_source_list(base_p.blur_bypass_sources));
+		auto clean_mosaics = strip_managed_names(split_source_list(base_p.mosaic_sources));
 		auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(base_p.layer_blur_overrides));
 		auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(base_p.layer_exposure_overrides));
+		auto clean_lmosaics = strip_managed_blurs(parse_layer_mosaic_map(base_p.layer_mosaic_overrides));
 		next.ui_bypass_sources = join_source_list(clean_uis);
 		next.blur_bypass_sources = join_source_list(clean_blurbyp);
+		next.mosaic_sources = join_source_list(clean_mosaics);
 		next.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
 		next.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
+		next.layer_mosaic_overrides = serialize_layer_mosaic_map(clean_lmosaics);
 	} else {
 		next.ui_bypass_sources = base_p.ui_bypass_sources;
 		next.blur_bypass_sources = base_p.blur_bypass_sources;
+		next.mosaic_sources = base_p.mosaic_sources;
 		next.layer_blur_overrides = base_p.layer_blur_overrides;
 		next.layer_exposure_overrides = base_p.layer_exposure_overrides;
+		next.layer_mosaic_overrides = base_p.layer_mosaic_overrides;
 	}
 	next.quality_tier = base_p.quality_tier;
 	next.ab_compare_enabled = base_p.ab_compare_enabled;
@@ -2626,10 +3123,19 @@ void OpticsDock::applyPresetToHandle(void *handle, const PresetEntry &entry, boo
 	next.cam_parallax = base_p.cam_parallax;
 	next.cam_dof_rack = base_p.cam_dof_rack;
 	next.cam_handheld = base_p.cam_handheld;
+	next.cam_motion_mode = base_p.cam_motion_mode;
+	next.cam_motion_speed = base_p.cam_motion_speed;
+	next.cam_motion_amp = base_p.cam_motion_amp;
 	next.cam_transition_style = base_p.cam_transition_style;
 	next.cam_transition_dur = base_p.cam_transition_dur;
 	next.cam_sync_preset_transition = base_p.cam_sync_preset_transition;
 	next.active_camera_shot_id = base_p.active_camera_shot_id;
+	next.cam_beat_enabled = base_p.cam_beat_enabled;
+	next.cam_beat_audio_source = base_p.cam_beat_audio_source;
+	next.cam_beat_group_size = base_p.cam_beat_group_size;
+	next.cam_beat_switch_groups = base_p.cam_beat_switch_groups;
+	next.cam_beat_sensitivity = base_p.cam_beat_sensitivity;
+	next.cam_beat_order = base_p.cam_beat_order;
 
 	if (is_active_ui && handle == active_handle_) {
 		neutral_baseline_ = false;
@@ -2820,12 +3326,16 @@ void OpticsDock::onClearManagedLayersClicked()
 
 	auto clean_uis = strip_managed_names(split_source_list(working_params_.ui_bypass_sources));
 	auto clean_blurbyp = strip_managed_names(split_source_list(working_params_.blur_bypass_sources));
+	auto clean_mosaics = strip_managed_names(split_source_list(working_params_.mosaic_sources));
 	auto clean_blurs = strip_managed_blurs(parse_layer_blur_map(working_params_.layer_blur_overrides));
 	auto clean_exps = strip_managed_blurs(parse_layer_exposure_map(working_params_.layer_exposure_overrides));
+	auto clean_lmosaics = strip_managed_blurs(parse_layer_mosaic_map(working_params_.layer_mosaic_overrides));
 	working_params_.ui_bypass_sources = join_source_list(clean_uis);
 	working_params_.blur_bypass_sources = join_source_list(clean_blurbyp);
+	working_params_.mosaic_sources = join_source_list(clean_mosaics);
 	working_params_.layer_blur_overrides = serialize_layer_blur_map(clean_blurs);
 	working_params_.layer_exposure_overrides = serialize_layer_exposure_map(clean_exps);
+	working_params_.layer_mosaic_overrides = serialize_layer_mosaic_map(clean_lmosaics);
 	pushUiParamsToFilter(true, true);
 	refreshSceneItems();
 
@@ -2979,8 +3489,10 @@ void OpticsDock::refreshSceneItems()
 		auto char_sel = split_source_list(working_params_.character_sources);
 		auto ui_sel = split_source_list(working_params_.ui_bypass_sources);
 		auto blur_byp_sel = split_source_list(working_params_.blur_bypass_sources);
+		auto mosaic_sel = split_source_list(working_params_.mosaic_sources);
 		auto blur_map = parse_layer_blur_map(working_params_.layer_blur_overrides);
 		auto exposure_map = parse_layer_exposure_map(working_params_.layer_exposure_overrides);
+		auto mosaic_map = parse_layer_mosaic_map(working_params_.layer_mosaic_overrides);
 
 		auto contains = [](const std::vector<std::string> &v, const std::string &s) {
 			return std::find(v.begin(), v.end(), s) != v.end();
@@ -2995,7 +3507,7 @@ void OpticsDock::refreshSceneItems()
 				quick_sel_idx = quick_char_combo_->count() - 1;
 			}
 
-			// Sleek per-layer dark card with [Role Tags] + [Independent Lens Blur Slider + Numeric Input]
+			// Sleek per-layer dark card: Full-width Name + 4 Role Pills + [Blur / Light / Mosaic] Sliders
 			auto *row_card = new QFrame(layer_cards_host_);
 			row_card->setObjectName("ovfxLayerRowCard");
 			row_card->setStyleSheet(
@@ -3004,23 +3516,26 @@ void OpticsDock::refreshSceneItems()
 			rlay->setContentsMargins(8, 7, 8, 7);
 			rlay->setSpacing(5);
 
-			// Top line: Layer name + [角色] + [免特效] + [免模糊] pill buttons
-			auto *top = new QHBoxLayout();
-			top->setContentsMargins(0, 0, 0, 0);
-			top->setSpacing(4);
-
+			// Row 1: Full-width layer name (never squished on narrow docks!)
 			auto *name_lbl = new QLabel(qn);
 			name_lbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 			name_lbl->setToolTip(qn);
 			name_lbl->setStyleSheet(
 				it->visible ? "color: #F1F5F9; font-weight: bold; font-size: 11.5px; background: transparent;"
 					    : "color: #64748B; font-size: 11.5px; background: transparent;");
+			rlay->addWidget(name_lbl);
+
+			// Row 2: 4 compact toggle pills [角色] [免特效] [免模糊] [马赛克]
+			auto *tags_row = new QHBoxLayout();
+			tags_row->setContentsMargins(0, 0, 0, 0);
+			tags_row->setSpacing(4);
 
 			auto *char_btn = new QPushButton(LQ("角色", "Char"));
 			char_btn->setObjectName("ovfxTagChar");
 			char_btn->setCheckable(true);
 			char_btn->setChecked(contains(char_sel, it->name));
 			char_btn->setFixedHeight(22);
+			char_btn->setMinimumWidth(0);
 			char_btn->setCursor(Qt::PointingHandCursor);
 			char_btn->setToolTip(LQ("标记为角色主体层（下方归背景，上方归前景，角色本身不吃背景/前景虚化）",
 						"Mark as Character subject (below = BG, above = FG; character stays sharp)"));
@@ -3030,6 +3545,7 @@ void OpticsDock::refreshSceneItems()
 			ui_btn->setCheckable(true);
 			ui_btn->setChecked(contains(ui_sel, it->name));
 			ui_btn->setFixedHeight(22);
+			ui_btn->setMinimumWidth(0);
 			ui_btn->setCursor(Qt::PointingHandCursor);
 			ui_btn->setToolTip(LQ(
 				"豁免滤镜特效：跳过光影、聚光灯、调色、辉光与鱼眼/CRT/故障畸变，保留原色（不勾选「免模糊」时仍可虚化）",
@@ -3041,19 +3557,31 @@ void OpticsDock::refreshSceneItems()
 			blur_bypass_btn->setCheckable(true);
 			blur_bypass_btn->setChecked(is_blur_exempt);
 			blur_bypass_btn->setFixedHeight(22);
+			blur_bypass_btn->setMinimumWidth(0);
 			blur_bypass_btn->setCursor(Qt::PointingHandCursor);
 			blur_bypass_btn->setToolTip(LQ(
 				"豁免镜头模糊：跳过背景虚化、前景虚化与单层模糊，100% 保持清晰锐利（不勾选「免特效」时仍正常融入光影与特效）",
 				"Bypass BG/FG & per-layer blur to stay 100% crisp (still receives lighting & grading unless No FX is also on)"));
 
-			top->addWidget(name_lbl, 1);
-			top->addWidget(char_btn);
-			top->addWidget(ui_btn);
-			top->addWidget(blur_bypass_btn);
-			rlay->addLayout(top);
+			auto *mosaic_btn = new QPushButton(LQ("马赛克", "Mosaic"));
+			mosaic_btn->setObjectName("ovfxTagMosaic");
+			mosaic_btn->setCheckable(true);
+			mosaic_btn->setChecked(contains(mosaic_sel, it->name));
+			mosaic_btn->setFixedHeight(22);
+			mosaic_btn->setMinimumWidth(0);
+			mosaic_btn->setCursor(Qt::PointingHandCursor);
+			mosaic_btn->setToolTip(LQ(
+				"勾选后立即对该图层开启像素马赛克（自动切到「仅指定图层」，可用全局「🟩 马赛克」或下方独立滑条控块大小）",
+				"Pixelate this specific layer (auto-selects Selected Layers mode; control block size globally or with the slider below)"));
 
-			// Row 2: Per-layer optical lens bokeh blur slider + direct editable numeric box
-			const int sub_lbl_w = is_en() ? 32 : 28;
+			tags_row->addWidget(char_btn, 1);
+			tags_row->addWidget(ui_btn, 1);
+			tags_row->addWidget(blur_bypass_btn, 1);
+			tags_row->addWidget(mosaic_btn, 1);
+			rlay->addLayout(tags_row);
+
+			// Row 3: Per-layer optical lens bokeh blur slider + direct editable numeric box
+			const int sub_lbl_w = is_en() ? 38 : 28;
 			auto *bot = new QHBoxLayout();
 			bot->setContentsMargins(0, 0, 0, 0);
 			bot->setSpacing(6);
@@ -3091,7 +3619,7 @@ void OpticsDock::refreshSceneItems()
 			bot->addWidget(bl_spin);
 			rlay->addLayout(bot);
 
-			// Row 3: Per-layer physical linear brightness (EV) slider + direct editable numeric box
+			// Row 4: Per-layer physical linear brightness (EV) slider + direct editable numeric box
 			auto *br_row = new QHBoxLayout();
 			br_row->setContentsMargins(0, 0, 0, 0);
 			br_row->setSpacing(6);
@@ -3127,18 +3655,57 @@ void OpticsDock::refreshSceneItems()
 			br_row->addWidget(br_spin);
 			rlay->addLayout(br_row);
 
+			// Row 5: Per-layer independent square mosaic slider + direct editable numeric box
+			auto *ms_row = new QHBoxLayout();
+			ms_row->setContentsMargins(0, 0, 0, 0);
+			ms_row->setSpacing(6);
+
+			auto *ms_lbl = new QLabel(LQ("打码", "Mosaic"));
+			ms_lbl->setFixedWidth(sub_lbl_w);
+			ms_lbl->setStyleSheet("color: #8B95AB; font-size: 11px; background: transparent;");
+
+			auto *ms_slider = new NoWheelSlider(Qt::Horizontal);
+			ms_slider->setRange(0, 64); // 0 .. 64 px
+			ms_slider->setMinimumWidth(0);
+			ms_slider->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+			ms_slider->setToolTip(
+				LQ("单独为该图层设置像素马赛克块大小，完全不影响其他图层（双击恢复 0 px）",
+				   "Independent square pixel mosaic size for this layer only (double-click to reset to 0 px)"));
+
+			auto *ms_spin = new NoWheelDoubleSpinBox();
+			ms_spin->setRange(0.0, 64.0);
+			ms_spin->setDecimals(0);
+			ms_spin->setSingleStep(2.0);
+			ms_spin->setSuffix(" px");
+			ms_spin->setMaximumWidth(68);
+			ms_spin->setMinimumWidth(56);
+
+			float cur_mos = 0.0f;
+			auto mit = mosaic_map.find(it->name);
+			if (mit != mosaic_map.end())
+				cur_mos = std::clamp(mit->second, 0.0f, 64.0f);
+			ms_slider->setValue(static_cast<int>(std::lround(cur_mos)));
+			ms_spin->setValue(static_cast<double>(cur_mos));
+
+			ms_row->addWidget(ms_lbl);
+			ms_row->addWidget(ms_slider, 1);
+			ms_row->addWidget(ms_spin);
+			rlay->addLayout(ms_row);
+
 			layer_cards_layout_->addWidget(row_card);
 
 			size_t row_idx = layer_rows_.size();
-			layer_rows_.push_back(
-				{it->name, char_btn, ui_btn, blur_bypass_btn, bl_slider, bl_spin, br_slider, br_spin});
+			layer_rows_.push_back({it->name, char_btn, ui_btn, blur_bypass_btn, mosaic_btn, bl_slider,
+					       bl_spin, br_slider, br_spin, ms_slider, ms_spin});
 
 			bl_slider->setResetCallback([this, row_idx]() { resetLayerBlurToDefault(row_idx); });
 			br_slider->setResetCallback([this, row_idx]() { resetLayerExposureToDefault(row_idx); });
+			ms_slider->setResetCallback([this, row_idx]() { resetLayerMosaicToDefault(row_idx); });
 
 			connect(char_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
 			connect(ui_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
 			connect(blur_bypass_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
+			connect(mosaic_btn, &QPushButton::toggled, this, [this](bool) { onLayerSelectionChanged(); });
 
 			connect(bl_slider, &QSlider::valueChanged, this, [this, row_idx](int raw) {
 				if (syncing_ui_ || row_idx >= layer_rows_.size())
@@ -3182,6 +3749,26 @@ void OpticsDock::refreshSceneItems()
 						static_cast<int>(std::lround(dv * 100.0)));
 					syncing_ui_ = false;
 					onLayerExposureChanged();
+				});
+
+			connect(ms_slider, &QSlider::valueChanged, this, [this, row_idx](int raw) {
+				if (syncing_ui_ || row_idx >= layer_rows_.size())
+					return;
+				beginContinuousUndo();
+				syncing_ui_ = true;
+				layer_rows_[row_idx].mosaic_spin->setValue(static_cast<double>(raw));
+				syncing_ui_ = false;
+				onLayerMosaicChanged();
+			});
+			connect(ms_spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+				[this, row_idx](double dv) {
+					if (syncing_ui_ || row_idx >= layer_rows_.size())
+						return;
+					recordUndoPoint();
+					syncing_ui_ = true;
+					layer_rows_[row_idx].mosaic_slider->setValue(static_cast<int>(std::lround(dv)));
+					syncing_ui_ = false;
+					onLayerMosaicChanged();
 				});
 		}
 
@@ -3240,9 +3827,12 @@ void OpticsDock::onLayerSelectionChanged()
 
 	recordUndoPoint();
 
+	const auto prev_mosaics = split_source_list(working_params_.mosaic_sources);
+
 	std::vector<std::string> chars;
 	std::vector<std::string> uis;
 	std::vector<std::string> blur_byps;
+	std::vector<std::string> mosaics;
 	for (const auto &row : layer_rows_) {
 		if (row.char_btn && row.char_btn->isChecked())
 			chars.push_back(row.name);
@@ -3251,6 +3841,8 @@ void OpticsDock::onLayerSelectionChanged()
 		const bool b_ex = row.blur_bypass_btn && row.blur_bypass_btn->isChecked();
 		if (b_ex)
 			blur_byps.push_back(row.name);
+		if (row.mosaic_btn && row.mosaic_btn->isChecked())
+			mosaics.push_back(row.name);
 		if (row.blur_slider)
 			row.blur_slider->setEnabled(!b_ex);
 		if (row.blur_spin)
@@ -3260,6 +3852,25 @@ void OpticsDock::onLayerSelectionChanged()
 	working_params_.character_sources = join_source_list(chars);
 	working_params_.ui_bypass_sources = join_source_list(uis);
 	working_params_.blur_bypass_sources = join_source_list(blur_byps);
+	working_params_.mosaic_sources = join_source_list(mosaics);
+
+	// 1-click delight: checking a layer's Mosaic pill immediately switches target to "Selected Layers"
+	// and bumps global mosaic block size to 16 px if it was 0!
+	bool need_sync_global = false;
+	if (mosaics.size() > prev_mosaics.size()) {
+		if (working_params_.fx_mosaic_target != 3) {
+			working_params_.fx_mosaic_target = 3;
+			need_sync_global = true;
+		}
+		if (working_params_.fx_mosaic < 1.0f) {
+			working_params_.fx_mosaic = 16.0f;
+			need_sync_global = true;
+		}
+	}
+
+	if (need_sync_global) {
+		syncWidgetsFromParams(working_params_);
+	}
 	pushUiParamsToFilter(false, true);
 
 	// Sync Tab 1 quick character dropdown without tearing down Tab 3 cards
@@ -3316,6 +3927,24 @@ void OpticsDock::onLayerExposureChanged()
 	scheduleDebouncedPersist();
 }
 
+void OpticsDock::onLayerMosaicChanged()
+{
+	if (syncing_ui_ || !active_handle_)
+		return;
+
+	std::unordered_map<std::string, float> mmap;
+	for (const auto &row : layer_rows_) {
+		if (!row.mosaic_spin)
+			continue;
+		float v = static_cast<float>(row.mosaic_spin->value());
+		if (v > 0.5f)
+			mmap[row.name] = std::clamp(v, 0.0f, 64.0f);
+	}
+	working_params_.layer_mosaic_overrides = serialize_layer_mosaic_map(mmap);
+	pushUiParamsToFilter(false, false);
+	scheduleDebouncedPersist();
+}
+
 void OpticsDock::onClearAllLayerBlurs()
 {
 	if (!active_handle_)
@@ -3332,6 +3961,17 @@ void OpticsDock::onClearAllLayerExposures()
 		return;
 	recordUndoPoint();
 	working_params_.layer_exposure_overrides.clear();
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
+void OpticsDock::onClearAllLayerMosaics()
+{
+	if (!active_handle_)
+		return;
+	recordUndoPoint();
+	working_params_.mosaic_sources.clear();
+	working_params_.layer_mosaic_overrides.clear();
 	syncLayerRowsFromParams(working_params_);
 	pushUiParamsToFilter(false, true);
 }
@@ -3462,6 +4102,44 @@ void OpticsDock::resetLayerExposureToDefault(size_t row_idx)
 	pushUiParamsToFilter(false, true);
 }
 
+void OpticsDock::resetLayerMosaicToDefault(size_t row_idx)
+{
+	if (syncing_ui_ || !active_handle_ || row_idx >= layer_rows_.size())
+		return;
+	const std::string &layer_name = layer_rows_[row_idx].name;
+	auto before_map = parse_layer_mosaic_map(pending_undo_ ? pending_undo_before_.layer_mosaic_overrides
+							       : working_params_.layer_mosaic_overrides);
+	const float before_v = (before_map.count(layer_name) > 0) ? before_map[layer_name] : 0.0f;
+
+	auto mmap = parse_layer_mosaic_map(working_params_.layer_mosaic_overrides);
+	mmap.erase(layer_name);
+
+	if (pending_undo_) {
+		if (before_v <= 0.5f) {
+			pending_undo_ = false;
+			if (undo_commit_timer_)
+				undo_commit_timer_->stop();
+			working_params_.layer_mosaic_overrides = serialize_layer_mosaic_map(mmap);
+			syncLayerRowsFromParams(working_params_);
+			pushUiParamsToFilter(false, true);
+			return;
+		}
+		working_params_.layer_mosaic_overrides = serialize_layer_mosaic_map(mmap);
+		syncLayerRowsFromParams(working_params_);
+		pushUiParamsToFilter(false, true);
+		flushPendingUndo();
+		return;
+	}
+
+	if (before_v <= 0.5f)
+		return;
+
+	recordUndoPoint();
+	working_params_.layer_mosaic_overrides = serialize_layer_mosaic_map(mmap);
+	syncLayerRowsFromParams(working_params_);
+	pushUiParamsToFilter(false, true);
+}
+
 void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget)
 {
 	bool prev_sync = syncing_ui_;
@@ -3469,8 +4147,10 @@ void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget
 	auto char_sel = split_source_list(p.character_sources);
 	auto ui_sel = split_source_list(p.ui_bypass_sources);
 	auto blur_byp_sel = split_source_list(p.blur_bypass_sources);
+	auto mosaic_sel = split_source_list(p.mosaic_sources);
 	auto blur_map = parse_layer_blur_map(p.layer_blur_overrides);
 	auto exposure_map = parse_layer_exposure_map(p.layer_exposure_overrides);
+	auto mosaic_map = parse_layer_mosaic_map(p.layer_mosaic_overrides);
 
 	auto contains = [](const std::vector<std::string> &v, const std::string &s) {
 		return std::find(v.begin(), v.end(), s) != v.end();
@@ -3484,6 +4164,8 @@ void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget
 		const bool b_ex = contains(blur_byp_sel, row.name);
 		if (row.blur_bypass_btn && row.blur_bypass_btn != skip_widget)
 			row.blur_bypass_btn->setChecked(b_ex);
+		if (row.mosaic_btn && row.mosaic_btn != skip_widget)
+			row.mosaic_btn->setChecked(contains(mosaic_sel, row.name));
 		float b = 0.0f;
 		auto it = blur_map.find(row.name);
 		if (it != blur_map.end())
@@ -3506,6 +4188,17 @@ void OpticsDock::syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget
 		}
 		if (row.bright_spin && row.bright_spin != skip_widget) {
 			row.bright_spin->setValue(static_cast<double>(ev));
+		}
+
+		float mos = 0.0f;
+		auto mit = mosaic_map.find(row.name);
+		if (mit != mosaic_map.end())
+			mos = std::clamp(mit->second, 0.0f, 64.0f);
+		if (row.mosaic_slider && row.mosaic_slider != skip_widget) {
+			row.mosaic_slider->setValue(static_cast<int>(std::lround(mos)));
+		}
+		if (row.mosaic_spin && row.mosaic_spin != skip_widget) {
+			row.mosaic_spin->setValue(static_cast<double>(mos));
 		}
 	}
 	syncing_ui_ = prev_sync;
@@ -3567,6 +4260,47 @@ void OpticsDock::syncWidgetsFromParams(const FxParams &p, QWidget *skip_widget)
 		int cidx = cam_transition_combo_->findData(p.cam_transition_style);
 		if (cidx >= 0)
 			cam_transition_combo_->setCurrentIndex(cidx);
+	}
+	if (cam_motion_combo_ && cam_motion_combo_ != skip_widget) {
+		int midx = cam_motion_combo_->findData(p.cam_motion_mode);
+		if (midx >= 0)
+			cam_motion_combo_->setCurrentIndex(midx);
+	}
+	if (cam_beat_audio_combo_ && cam_beat_audio_combo_ != skip_widget) {
+		const QString ch = QString::fromStdString(p.cam_beat_audio_source.empty() ? "__TRACK_0__"
+											  : p.cam_beat_audio_source);
+		int bidx = cam_beat_audio_combo_->findData(ch);
+		if (bidx < 0) {
+			cam_beat_audio_combo_->addItem(LQ("🔊 %1（离线）", "🔊 %1 (Offline)").arg(ch), ch);
+			bidx = cam_beat_audio_combo_->count() - 1;
+		}
+		cam_beat_audio_combo_->setCurrentIndex(bidx);
+	}
+	if (cam_beat_group_combo_ && cam_beat_group_combo_ != skip_widget) {
+		int gidx = cam_beat_group_combo_->findData(p.cam_beat_group_size);
+		if (gidx >= 0)
+			cam_beat_group_combo_->setCurrentIndex(gidx);
+	}
+	if (cam_beat_switch_combo_ && cam_beat_switch_combo_ != skip_widget) {
+		int sidx = cam_beat_switch_combo_->findData(p.cam_beat_switch_groups);
+		if (sidx >= 0)
+			cam_beat_switch_combo_->setCurrentIndex(sidx);
+	}
+	if (cam_beat_order_combo_ && cam_beat_order_combo_ != skip_widget) {
+		int oidx = cam_beat_order_combo_->findData(p.cam_beat_order);
+		if (oidx >= 0)
+			cam_beat_order_combo_->setCurrentIndex(oidx);
+	}
+	updateBeatRuleHint();
+	if (quick_mosaic_target_combo_ && quick_mosaic_target_combo_ != skip_widget) {
+		int qmtidx = quick_mosaic_target_combo_->findData(p.fx_mosaic_target);
+		if (qmtidx >= 0)
+			quick_mosaic_target_combo_->setCurrentIndex(qmtidx);
+	}
+	if (mosaic_target_combo_ && mosaic_target_combo_ != skip_widget) {
+		int mtidx = mosaic_target_combo_->findData(p.fx_mosaic_target);
+		if (mtidx >= 0)
+			mosaic_target_combo_->setCurrentIndex(mtidx);
 	}
 	if (cam_framing_widget_ && cam_framing_widget_ != skip_widget) {
 		cam_framing_widget_->setCameraState(p.cam_pan_x, p.cam_pan_y, p.cam_zoom, p.cam_roll_deg,
@@ -3685,8 +4419,10 @@ void OpticsDock::onResetCurrentPreset()
 	next.character_sources = working_params_.character_sources;
 	next.ui_bypass_sources = working_params_.ui_bypass_sources;
 	next.blur_bypass_sources = working_params_.blur_bypass_sources;
+	next.mosaic_sources = working_params_.mosaic_sources;
 	next.layer_blur_overrides = working_params_.layer_blur_overrides;
 	next.layer_exposure_overrides = working_params_.layer_exposure_overrides;
+	next.layer_mosaic_overrides = working_params_.layer_mosaic_overrides;
 	next.quality_tier = working_params_.quality_tier;
 	next.ab_compare_enabled = working_params_.ab_compare_enabled;
 	next.ab_split_pos = working_params_.ab_split_pos;
@@ -3699,10 +4435,19 @@ void OpticsDock::onResetCurrentPreset()
 	next.cam_parallax = working_params_.cam_parallax;
 	next.cam_dof_rack = working_params_.cam_dof_rack;
 	next.cam_handheld = working_params_.cam_handheld;
+	next.cam_motion_mode = working_params_.cam_motion_mode;
+	next.cam_motion_speed = working_params_.cam_motion_speed;
+	next.cam_motion_amp = working_params_.cam_motion_amp;
 	next.cam_transition_style = working_params_.cam_transition_style;
 	next.cam_transition_dur = working_params_.cam_transition_dur;
 	next.cam_sync_preset_transition = working_params_.cam_sync_preset_transition;
 	next.active_camera_shot_id = working_params_.active_camera_shot_id;
+	next.cam_beat_enabled = working_params_.cam_beat_enabled;
+	next.cam_beat_audio_source = working_params_.cam_beat_audio_source;
+	next.cam_beat_group_size = working_params_.cam_beat_group_size;
+	next.cam_beat_switch_groups = working_params_.cam_beat_switch_groups;
+	next.cam_beat_sensitivity = working_params_.cam_beat_sensitivity;
+	next.cam_beat_order = working_params_.cam_beat_order;
 	neutral_baseline_ = (entry == nullptr);
 	working_params_ = next;
 	syncWidgetsFromParams(working_params_);
@@ -3736,6 +4481,12 @@ void OpticsDock::onResetAllToClean()
 	next.cam_transition_style = working_params_.cam_transition_style;
 	next.cam_transition_dur = working_params_.cam_transition_dur;
 	next.cam_sync_preset_transition = working_params_.cam_sync_preset_transition;
+	next.cam_beat_enabled = false;
+	next.cam_beat_audio_source = working_params_.cam_beat_audio_source;
+	next.cam_beat_group_size = working_params_.cam_beat_group_size;
+	next.cam_beat_switch_groups = working_params_.cam_beat_switch_groups;
+	next.cam_beat_sensitivity = working_params_.cam_beat_sensitivity;
+	next.cam_beat_order = working_params_.cam_beat_order;
 	neutral_baseline_ = true;
 	working_params_ = next;
 	if (preset_desc_label_) {
@@ -3769,6 +4520,7 @@ void OpticsDock::onObsSceneChanged()
 void OpticsDock::onObsSceneListChanged()
 {
 	refreshInstances();
+	refreshAudioSources();
 	syncActiveObsScene(false);
 	refreshSceneBindings();
 }

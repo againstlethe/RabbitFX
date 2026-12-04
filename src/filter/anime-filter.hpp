@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "beat-detector.hpp"
 #include "fx-params.hpp"
 #include "render-graph.hpp"
 #include "scene-splitter.hpp"
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -60,6 +62,8 @@ public:
 	static bool apply_camera_shot(void *handle, const CameraShot &shot, bool persist_to_obs = true);
 	static bool reset_camera_to_wide(void *handle, bool persist_to_obs = true);
 	static bool trigger_preset_transition_pulse(void *handle, float duration_override = -1.0f);
+	static bool trigger_next_beat_shot(void *handle);
+	static bool get_instance_beat_telemetry(void *handle, BeatTelemetry &out_tel, std::string &out_active_shot_id);
 
 	// Multi-scene lookup & 1-click attach helpers (call from UI thread)
 	static void *find_filter_on_source(obs_source_t *parent_source);
@@ -91,10 +95,18 @@ public:
 private:
 	void sync_from_settings(obs_data_t *settings);
 	void refresh_render_caches_if_needed();
+	void sync_beat_detector_if_dirty();
+	void start_camera_shot_locked(const CameraShot &shot, float duration_override = -1.0f);
+	bool pick_next_beat_shot(const std::string &current_id, int order_mode, CameraShot &out_shot);
 
 	obs_source_t *context_ = nullptr;
 	SceneSplitter splitter_;
 	RenderGraph graph_;
+	BeatDetector beat_detector_;
+	std::atomic<bool> beat_config_dirty_{true};
+	int beat_pingpong_dir_ = 1;
+	std::vector<std::string> beat_recent_ids_;
+	std::mt19937 beat_rng_{0x52465831u};
 
 	mutable std::mutex params_mutex_;
 	FxParams current_params_;
@@ -112,12 +124,23 @@ private:
 		float parallax = 0.65f;
 		float dof_rack = 0.0f;
 		float handheld = 0.0f;
+		int motion_mode = 0;
+		float motion_speed = 0.45f;
+		float motion_amp = 0.35f;
 	};
 	CamPose cam_from_{};
 	CamPose cam_target_{};
 	float cam_anim_t_ = 1.0f;
 	float cam_anim_dur_ = 0.0f;
 	int cam_anim_style_ = 0;
+
+	// Integrated-phase continuous camera motion state (zero jump on speed edit or shot cut!)
+	float cam_motion_phase_ = 0.0f;
+	float cam_motion_elapsed_ = 0.0f;
+	float cam_out_cont_px_ = 0.0f;
+	float cam_out_cont_py_ = 0.0f;
+	float cam_out_cont_zm_ = 0.0f;
+	float cam_out_cont_rl_ = 0.0f;
 
 	float preset_trans_t_ = 1.0f;
 	float preset_trans_dur_ = 0.0f;
@@ -132,13 +155,17 @@ private:
 	std::string cached_char_str_;
 	std::string cached_ui_str_;
 	std::string cached_blur_bypass_str_;
+	std::string cached_mosaic_str_;
 	std::string cached_blur_str_;
 	std::string cached_exposure_str_;
+	std::string cached_layer_mosaic_str_;
 	FastStringSet cached_char_set_;
 	FastStringSet cached_ui_set_;
 	FastStringSet cached_blur_bypass_set_;
+	FastStringSet cached_mosaic_set_;
 	FastBlurMap cached_blur_map_;
 	FastBlurMap cached_exposure_map_;
+	FastBlurMap cached_layer_mosaic_map_;
 	bool cached_is_passthrough_ = false;
 
 	float elapsed_sec_ = 0.0f;

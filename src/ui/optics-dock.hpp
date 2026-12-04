@@ -54,10 +54,12 @@ public slots:
 	void refreshSceneItems();
 	void refreshSceneBindings();
 	void refreshCameraShots();
+	void refreshAudioSources();
 	void triggerCameraShotHotkey(int slot);
 	void onObsSceneChanged();
 	void onObsSceneListChanged();
 	void updateTelemetry();
+	void updateBeatMonitor();
 
 protected:
 	void resizeEvent(QResizeEvent *event) override;
@@ -91,10 +93,13 @@ private:
 		QPushButton *char_btn = nullptr;
 		QPushButton *ui_btn = nullptr;          // 免特效（跳过滤镜/光影/聚光灯/调色/创意畸变）
 		QPushButton *blur_bypass_btn = nullptr; // 免模糊（跳过背景/前景全局虚化及单层模糊）
+		QPushButton *mosaic_btn = nullptr;      // 马赛克（指定参与全局马赛克的图层）
 		QSlider *blur_slider = nullptr;
 		QDoubleSpinBox *blur_spin = nullptr;
 		QSlider *bright_slider = nullptr;
 		QDoubleSpinBox *bright_spin = nullptr;
+		QSlider *mosaic_slider = nullptr;
+		QDoubleSpinBox *mosaic_spin = nullptr;
 	};
 
 	void buildUi();
@@ -120,9 +125,11 @@ private:
 	void applyCameraShotToHandle(void *handle, const CameraShot &shot, bool is_active_ui, bool record_undo);
 	void onCameraShotCardClicked(const QString &shot_id);
 	void onSaveCameraShotClicked();
+	void onUpdateCameraShotClicked();
 	void onResetCameraWideClicked();
 	void onDeleteCameraShotClicked();
 	void onResetDefaultCameraShotsClicked();
+	void updateBeatRuleHint();
 
 	void loadSelectedInstanceToUi();
 	void pushUiParamsToFilter(bool morph = false, bool persist = true);
@@ -154,8 +161,10 @@ private:
 	void onLayerSelectionChanged();
 	void onLayerBlurChanged();
 	void onLayerExposureChanged();
+	void onLayerMosaicChanged();
 	void onClearAllLayerBlurs();
 	void onClearAllLayerExposures();
+	void onClearAllLayerMosaics();
 	void onQuickCharComboChanged(int idx);
 	void onToggleLanguageClicked();
 	void syncLayerRowsFromParams(const FxParams &p, QWidget *skip_widget = nullptr);
@@ -164,6 +173,7 @@ private:
 	void resetFloatSliderToDefault(size_t idx);
 	void resetLayerBlurToDefault(size_t row_idx);
 	void resetLayerExposureToDefault(size_t row_idx);
+	void resetLayerMosaicToDefault(size_t row_idx);
 
 	// Undo / Redo history with smart continuous drag coalescing
 	void recordUndoPoint();
@@ -205,6 +215,7 @@ private:
 
 	// Tab 1: 一键出片
 	QComboBox *quick_char_combo_ = nullptr;
+	QComboBox *quick_mosaic_target_combo_ = nullptr;
 	QPushButton *auto_adapt_btn_ = nullptr;
 	QLabel *auto_adapt_hint_ = nullptr;
 	QComboBox *pack_filter_combo_ = nullptr;
@@ -234,13 +245,21 @@ private:
 	// Tab 2: 映画运镜与视差转场
 	QGridLayout *camera_shot_grid_ = nullptr;
 	std::vector<CameraShotCardButton *> camera_shot_cards_;
+	QComboBox *cam_beat_audio_combo_ = nullptr;
+	QComboBox *cam_beat_group_combo_ = nullptr;
+	QComboBox *cam_beat_switch_combo_ = nullptr;
+	QComboBox *cam_beat_order_combo_ = nullptr;
+	QLabel *cam_beat_rule_hint_ = nullptr;
+	BeatMonitorWidget *cam_beat_monitor_ = nullptr;
 	QComboBox *cam_transition_combo_ = nullptr;
+	QComboBox *cam_motion_combo_ = nullptr;
 	CameraFramingWidget *cam_framing_widget_ = nullptr;
 
 	// Tab 3: 精细打光
 	QBoxLayout *rig_layout_ = nullptr;
 	LightDialWidget *light_dial_ = nullptr;
 	QLineEdit *lut_path_edit_ = nullptr;
+	QComboBox *mosaic_target_combo_ = nullptr;
 
 	// Tab 3: 图层与画质（含多场景预设绑定 + 单图层独立模糊与明暗）
 	QWidget *scene_bindings_host_ = nullptr;
@@ -259,6 +278,7 @@ private:
 	std::vector<ColorRow> color_rows_;
 
 	QTimer *telemetry_timer_ = nullptr;
+	QTimer *beat_ui_timer_ = nullptr;
 	QTimer *persist_timer_ = nullptr;
 	bool pending_persist_ = false;
 	int last_status_mode_ = -1;
